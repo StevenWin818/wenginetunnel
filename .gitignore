@@ -1,0 +1,26 @@
+*.iml
+.gradle
+/local.properties
+/.idea/
+.DS_Store
+/build
+/app/build
+/captures
+.externalNativeBuild
+.cxx
+local.properties
+
+# Privacy & Secrets
+webvpn-core/webvpn_cookie.txt
+*.log
+*.txt
+
+# Build Artifacts
+app/libs/webvpncore.aar
+app/libs/webvpncore-sources.jar
+webvpn-core/webvpncore.aar
+webvpn-core/webvpncore-sources.jar
+webvpn-core/cmd/main.exe
+webvpn-core/cmd/main
+webvpn-core/cmd/webvpn-core
+webvpn-core/cmd/webvpn-core.exe
