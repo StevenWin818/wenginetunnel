@@ -22,7 +22,7 @@ class LoginManager(private val securityManager: SecurityManager) {
             // 调用 Go 层的 CasLoginStart
             val status = Webvpncore.casLoginStart(
                 casUrl, user, pass, baseUrl, 
-                "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 Chrome/120.0.0.0", 
+                "", 
                 prevCookie
             )
             

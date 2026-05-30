@@ -504,7 +504,7 @@ type LoginResult struct {
 // 若返回状态为 "NEED_MFA"，则说明需要进行多因子认证，Kotlin 端应调用 CasSendSmsCode 触发短信，并弹出输入框。
 // 此时第二个返回值即为用于第二阶段提交校验的 execution 流水号。
 func CasLoginStart(casLoginURL string, username string, password string, webvpnBaseURL string, userAgentStr string, previousCookieStr string) (*LoginResult, error) {
-	status, exec, err := PerformCasLoginStart(casLoginURL, username, password, webvpnBaseURL, previousCookieStr)
+	status, exec, err := performCasLoginStart(casLoginURL, username, password, webvpnBaseURL, previousCookieStr)
 	if err != nil {
 		return nil, err
 	}

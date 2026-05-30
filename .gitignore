@@ -24,3 +24,6 @@ webvpn-core/cmd/main.exe
 webvpn-core/cmd/main
 webvpn-core/cmd/webvpn-core
 webvpn-core/cmd/webvpn-core.exe
+
+# Release Artifacts
+app/release/

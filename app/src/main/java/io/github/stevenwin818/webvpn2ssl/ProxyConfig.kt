@@ -6,8 +6,8 @@ import kotlinx.parcelize.Parcelize
 @Parcelize
 data class ProxyConfig(
     val webvpnBaseUrl: String = "https://v.guet.edu.cn",
-    val casLoginUrl: String = "https://v.guet.edu.cn/authserver/login",
-    val userAgent: String = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36",
+    val casLoginUrl: String = "https://v.guet.edu.cn/https/77726476706e69737468656265737421f3f652d220256d44300d8db9d6562d/authserver/login",
+    val userAgent: String = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Mobile Safari/537.36 EdgA/148.0.0.0",
     
     // 代理模式
     val proxyMode: ProxyMode = ProxyMode.BY_APP,

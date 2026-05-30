@@ -44,6 +44,21 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.launch
 
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.IconButton
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.ExperimentalComposeUiApi
+import androidx.compose.ui.autofill.AutofillNode
+import androidx.compose.ui.autofill.AutofillType
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalAutofill
+import androidx.compose.ui.platform.LocalAutofillTree
+
 @Composable
 fun Webvpn2sslTheme(content: @Composable () -> Unit) {
     val colorScheme = lightColorScheme(
@@ -95,6 +110,8 @@ class MainActivity : ComponentActivity() {
                         when (currentTab) {
                             0 -> LoginScreen(
                                 config = config,
+                                initialUser = securityManager.getUsername() ?: "",
+                                initialPass = securityManager.getPassword() ?: "",
                                 onConfigChange = { config = it; securityManager.saveConfig(it) },
                                 onConnect = { user, pass ->
                                     lifecycleScope.launch {
@@ -108,6 +125,12 @@ class MainActivity : ComponentActivity() {
                                             is LoginResult.Error -> Toast.makeText(this@MainActivity, result.message, Toast.LENGTH_LONG).show()
                                         }
                                     }
+                                },
+                                onDisconnect = {
+                                    val serviceIntent = Intent(this@MainActivity, WebVpnService::class.java).apply {
+                                        action = "STOP"
+                                    }
+                                    startService(serviceIntent)
                                 }
                             )
                             1 -> SplitSettingsScreen(
@@ -171,20 +194,80 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 fun LoginScreen(config: ProxyConfig, initialUser: String, initialPass: String, onConfigChange: (ProxyConfig) -> Unit, onConnect: (String, String) -> Unit, onDisconnect: () -> Unit) {
     var user by remember { mutableStateOf(initialUser) }
     var pass by remember { mutableStateOf(initialPass) }
+    var passwordVisible by remember { mutableStateOf(false) }
+
+    val autofill = LocalAutofill.current
+    val autofillTree = LocalAutofillTree.current
 
     Column(modifier = Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.Center) {
         Text("WebVPN2SSL", style = MaterialTheme.typography.headlineLarge)
         Spacer(modifier = Modifier.height(24.dp))
-        TextField(value = config.webvpnBaseUrl, onValueChange = { onConfigChange(config.copy(webvpnBaseUrl = it)) }, label = { Text("WebVPN 地址") }, modifier = Modifier.fillMaxWidth())
+        
+        TextField(
+            value = config.webvpnBaseUrl, 
+            onValueChange = { onConfigChange(config.copy(webvpnBaseUrl = it)) }, 
+            label = { Text("WebVPN 地址") }, 
+            modifier = Modifier.fillMaxWidth()
+        )
+        
         Spacer(modifier = Modifier.height(8.dp))
-        TextField(value = user, onValueChange = { user = it }, label = { Text("用户名") }, modifier = Modifier.fillMaxWidth())
+        
+        // 用户名输入框 (支持 Autofill Username)
+        val userAutofillNode = remember {
+            AutofillNode(
+                autofillTypes = listOf(AutofillType.Username),
+                onFill = { user = it }
+            )
+        }
+        autofillTree += userAutofillNode
+        
+        TextField(
+            value = user, 
+            onValueChange = { user = it }, 
+            label = { Text("用户名") }, 
+            modifier = Modifier
+                .fillMaxWidth()
+                .onGloballyPositioned { userAutofillNode.boundingBox = it.localBoundingBoxOf(it) }
+                .onFocusChanged { if (it.isFocused) autofill?.requestAutofillForNode(userAutofillNode) else autofill?.cancelAutofillForNode(userAutofillNode) }
+        )
+        
         Spacer(modifier = Modifier.height(8.dp))
-        TextField(value = pass, onValueChange = { pass = it }, label = { Text("密码") }, modifier = Modifier.fillMaxWidth())
+        
+        // 密码输入框 (支持 Autofill Password + 掩码)
+        val passAutofillNode = remember {
+            AutofillNode(
+                autofillTypes = listOf(AutofillType.Password),
+                onFill = { pass = it }
+            )
+        }
+        autofillTree += passAutofillNode
+
+        TextField(
+            value = pass, 
+            onValueChange = { pass = it }, 
+            label = { Text("密码") },
+            visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+            trailingIcon = {
+                val image = if (passwordVisible) Icons.Filled.Visibility else Icons.Filled.VisibilityOff
+                val description = if (passwordVisible) "隐藏密码" else "显示密码"
+                IconButton(onClick = { passwordVisible = !passwordVisible }) {
+                    Icon(imageVector = image, contentDescription = description)
+                }
+            },
+            modifier = Modifier
+                .fillMaxWidth()
+                .onGloballyPositioned { passAutofillNode.boundingBox = it.localBoundingBoxOf(it) }
+                .onFocusChanged { if (it.isFocused) autofill?.requestAutofillForNode(passAutofillNode) else autofill?.cancelAutofillForNode(passAutofillNode) }
+        )
+        
         Spacer(modifier = Modifier.height(24.dp))
+        
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Button(onClick = { onConnect(user, pass) }, modifier = Modifier.weight(1f)) {
                 Text("连接")
@@ -245,10 +328,6 @@ fun MfaDialog(onDismiss: () -> Unit, onSendSms: () -> Unit, onSubmit: (String) -
             }
         },
         confirmButton = { Button(onClick = { onSubmit(code) }) { Text("验证") } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } }
-    )
-}
-nClick = { onSubmit(code) }) { Text("验证") } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } }
     )
 }

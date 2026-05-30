@@ -2,6 +2,8 @@ package webvpncore
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"net"
@@ -111,7 +113,7 @@ func PerformCasLogin(loginURL string, username string, password string) (*CasLog
 	if err != nil {
 		return nil, fmt.Errorf("创建 GET 请求失败: %w", err)
 	}
-	getReq.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36")
+	getReq.Header.Set("User-Agent", "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Mobile Safari/537.36 EdgA/148.0.0.0")
 	getReq.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8")
 	getReq.Header.Set("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
 	getReq.Header.Set("Upgrade-Insecure-Requests", "1")
@@ -158,10 +160,10 @@ func PerformCasLogin(loginURL string, username string, password string) (*CasLog
 
 	req, err := http.NewRequest("POST", loginURL, strings.NewReader(formData.Encode()))
 	if err != nil {
-		return nil, fmt.Errorf("创建 POST 登录请求失败: %w", err)
+		return nil, fmt.Errorf("创建 POST 请求失败: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36")
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Mobile Safari/537.36 EdgA/148.0.0.0")
 	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8")
 	req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
 
@@ -222,16 +224,81 @@ func PerformCasLogin(loginURL string, username string, password string) (*CasLog
 
 // 双因子 CAS 认证第一阶段：密码认证与短信码触发
 // 维持设备信任状态
-func PerformCasLoginStart(loginURL string, username string, password string, webvpnBaseURL string, previousCookieStr string) (status string, executionToken string, err error) {
+func performCasLoginStart(loginURL string, username string, password string, webvpnBaseURL string, previousCookieStr string) (status string, executionToken string, err error) {
+	// 补全 sduuid (WebVPN/WAF 设备指纹 Cookie) 以防被 CAS 认为是新设备或爬虫
+	if !strings.Contains(previousCookieStr, "sduuid=") {
+		sduuid := generateSDUUID()
+		if previousCookieStr != "" && !strings.HasSuffix(previousCookieStr, "; ") {
+			previousCookieStr += "; "
+		}
+		previousCookieStr += fmt.Sprintf("sduuid=%s", sduuid)
+	}
+
+	// ==========================================
+	// 尝试快速通道 (Fast-Path) 测试免密登录
+	// ==========================================
+	if previousCookieStr != "" {
+		fastJar, _ := cookiejar.New(nil)
+		injectCookiesToJar(fastJar, loginURL, previousCookieStr)
+		injectCookiesToJar(fastJar, webvpnBaseURL, previousCookieStr)
+
+		fastClient := &http.Client{
+			Transport: newFingerprintTransport(),
+			Jar:       fastJar,
+			Timeout:   20 * time.Second,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				return nil
+			},
+		}
+
+		fastReq, err := http.NewRequest("GET", loginURL, nil)
+		if err == nil {
+			fastReq.Header.Set("User-Agent", "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Mobile Safari/537.36 EdgA/148.0.0.0")
+			fastReq.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8")
+			fastReq.Header.Set("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+			fastReq.Header.Set("Upgrade-Insecure-Requests", "1")
+
+			if resp, err := fastClient.Do(fastReq); err == nil {
+				defer resp.Body.Close()
+				initialFinalURL := resp.Request.URL.String()
+
+				// 如果带有 Cookie 的初始访问直接跳转出了登录页，说明免密生效
+				if !strings.Contains(initialFinalURL, "authserver/login") {
+					fmt.Printf("[免密直达] 本地持久化 Cookie 有效，直接跳过认证！目标 URL: %s\n", initialFinalURL)
+
+					// 提取并更新 Cookie
+					parsedURL, _ := url.Parse(loginURL)
+					cookieMap := make(map[string]*http.Cookie)
+					testPaths := []string{"/", "/portal", "/login", parsedURL.Path}
+					for _, p := range testPaths {
+						u := &url.URL{Scheme: parsedURL.Scheme, Host: parsedURL.Host, Path: p}
+						for _, c := range fastClient.Jar.Cookies(u) {
+							cookieMap[c.Name] = c
+						}
+					}
+					var cookiePairs []string
+					for _, c := range cookieMap {
+						cookiePairs = append(cookiePairs, fmt.Sprintf("%s=%s", c.Name, c.Value))
+					}
+					return "SUCCESS", strings.Join(cookiePairs, "; "), nil
+				}
+				fmt.Printf("[免密失效] Cookie 已过期或失效，自动回退到密码/MFA 登录流程...\n")
+			}
+		}
+	}
+
+	// ==========================================
+	// 完整登录流程 (Fallback)
+	// ==========================================
+	// 创建全新的 CookieJar，避免将过期的 Session Cookie 发给 CAS 导致 "当前登录会话已失效" 拦截。
+	// 同时，仅注入设备授信 Cookie 以避免 CAS 将其识别为新设备从而强制 2FA。
 	jar, err := cookiejar.New(nil)
 	if err != nil {
 		return "", "", fmt.Errorf("创建 CookieJar 失败: %w", err)
 	}
-
-	// 如果传入了之前的 Cookie, 则注入到本次会话中
 	if previousCookieStr != "" {
-		injectCookiesToJar(jar, loginURL, previousCookieStr)
-		injectCookiesToJar(jar, webvpnBaseURL, previousCookieStr)
+		injectDeviceCookiesOnly(jar, loginURL, previousCookieStr)
+		injectDeviceCookiesOnly(jar, webvpnBaseURL, previousCookieStr)
 	}
 
 	mfaClient = &http.Client{
@@ -250,7 +317,7 @@ func PerformCasLoginStart(loginURL string, username string, password string, web
 	if err != nil {
 		return "", "", fmt.Errorf("创建 GET 请求失败: %w", err)
 	}
-	getReq.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36")
+	getReq.Header.Set("User-Agent", "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Mobile Safari/537.36 EdgA/148.0.0.0")
 	getReq.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8")
 	getReq.Header.Set("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
 	getReq.Header.Set("Upgrade-Insecure-Requests", "1")
@@ -260,29 +327,6 @@ func PerformCasLoginStart(loginURL string, username string, password string, web
 		return "", "", fmt.Errorf("访问登录页面失败: %w", err)
 	}
 	defer resp.Body.Close()
-
-	initialFinalURL := resp.Request.URL.String()
-	
-	// 如果带有 Cookie 的初始访问直接跳转出了登录页，说明免密生效
-	if !strings.Contains(initialFinalURL, "authserver/login") {
-		fmt.Printf("[免密直达] 本地持久化 Cookie 有效，直接跳过认证！目标 URL: %s\n", initialFinalURL)
-		
-		// 提取并更新 Cookie
-		parsedURL, _ := url.Parse(loginURL)
-		cookieMap := make(map[string]*http.Cookie)
-		testPaths := []string{"/", "/portal", "/login", parsedURL.Path}
-		for _, p := range testPaths {
-			u := &url.URL{Scheme: parsedURL.Scheme, Host: parsedURL.Host, Path: p}
-			for _, c := range mfaClient.Jar.Cookies(u) {
-				cookieMap[c.Name] = c
-			}
-		}
-		var cookiePairs []string
-		for _, c := range cookieMap {
-			cookiePairs = append(cookiePairs, fmt.Sprintf("%s=%s", c.Name, c.Value))
-		}
-		return "SUCCESS", strings.Join(cookiePairs, "; "), nil
-	}
 
 	bodyBytes, err := io.ReadAll(resp.Body)
 	if err != nil {
@@ -320,10 +364,10 @@ func PerformCasLoginStart(loginURL string, username string, password string, web
 
 	req, err := http.NewRequest("POST", loginURL, strings.NewReader(formData.Encode()))
 	if err != nil {
-		return "", "", fmt.Errorf("创建 POST 登录请求失败: %w", err)
+		return "", "", fmt.Errorf("创建 POST 请求失败: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36")
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Mobile Safari/537.36 EdgA/148.0.0.0")
 	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8")
 	req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
 
@@ -410,7 +454,7 @@ func PerformCasSendSmsCode(username string) error {
 		return fmt.Errorf("创建短信验证码发送请求失败: %w", err)
 	}
 	smsReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	smsReq.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36")
+	smsReq.Header.Set("User-Agent", "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Mobile Safari/537.36 EdgA/148.0.0.0")
 
 	smsResp, err := mfaClient.Do(smsReq)
 	if err != nil {
@@ -459,7 +503,7 @@ func PerformCasLoginSubmitMfa(execution string, smsCode string, trustDevice bool
 		return "", fmt.Errorf("创建提交验证码请求失败: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36")
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Mobile Safari/537.36 EdgA/148.0.0.0")
 
 	// 2. 投递验证码
 	resp, err := mfaClient.Do(req)
@@ -510,4 +554,43 @@ func injectCookiesToJar(jar http.CookieJar, targetURLStr string, cookieStr strin
 	req := http.Request{Header: header}
 	cookies := req.Cookies()
 	jar.SetCookies(parsedURL, cookies)
+}
+
+// 辅助函数：仅将表示设备授信/长效保持的 Cookie 解析并注入，主动丢弃会话相关的失效 Cookie
+func injectDeviceCookiesOnly(jar http.CookieJar, targetURLStr string, cookieStr string) {
+	parsedURL, err := url.Parse(targetURLStr)
+	if err != nil || cookieStr == "" {
+		return
+	}
+	header := http.Header{}
+	header.Add("Cookie", cookieStr)
+	req := http.Request{Header: header}
+	
+	var validCookies []*http.Cookie
+	for _, c := range req.Cookies() {
+		upperName := strings.ToUpper(c.Name)
+		// 丢弃会导致报错的旧 Session Cookie
+		if strings.Contains(upperName, "JSESSIONID") || 
+		   strings.Contains(upperName, "CASTGC") || 
+		   strings.Contains(upperName, "WENGINE_VPN_TICKET") {
+			continue
+		}
+		// 保留其它的持久化 Cookie (如 _cas_device_...)
+		validCookies = append(validCookies, c)
+	}
+	
+	if len(validCookies) > 0 {
+		jar.SetCookies(parsedURL, validCookies)
+	}
+}
+
+// 生成 32 位随机十六进制字符串，模拟前端 JS 生成的 sduuid 设备指纹
+func generateSDUUID() string {
+	b := make([]byte, 16)
+	_, err := rand.Read(b)
+	if err != nil {
+		// 如果随机数生成失败，回退到一个固定的假 UUID
+		return "e47adc6b197dc580d0d61b0cb682a128"
+	}
+	return hex.EncodeToString(b)
 }
