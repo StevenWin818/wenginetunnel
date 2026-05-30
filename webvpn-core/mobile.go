@@ -170,19 +170,33 @@ func handleProxyRequest(w http.ResponseWriter, r *http.Request) {
 	processForward(w, r)
 }
 
-// handleConnectTunnel 劫持 TCP 连接，以在隧道内部解析并转发明文 HTTP 流量（支持 Clash 代理流）
+// handleConnectTunnel 劫持 TCP 连接，为 HTTPS/TLS 等流量建立双向透明的 TCP 盲转发通道
 func handleConnectTunnel(w http.ResponseWriter, r *http.Request) {
 	hj, ok := w.(http.Hijacker)
 	if !ok {
 		http.Error(w, "webserver doesn't support hijacking", http.StatusInternalServerError)
 		return
 	}
-	conn, bufrw, err := hj.Hijack()
+	clientConn, bufrw, err := hj.Hijack()
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	defer conn.Close()
+	defer clientConn.Close()
+
+	netloc := r.URL.Host
+	if !strings.Contains(netloc, ":") {
+		netloc = netloc + ":80" // 默认端口，不过 CONNECT 绝大多数都是 :443
+	}
+
+	// 连接外部真正的目标服务器
+	targetConn, err := net.DialTimeout("tcp", netloc, 8*time.Second)
+	if err != nil {
+		bufrw.WriteString("HTTP/1.1 502 Bad Gateway\r\n\r\n")
+		bufrw.Flush()
+		return
+	}
+	defer targetConn.Close()
 
 	// 返回 200 Connection Established 建立隧道成功
 	_, err = bufrw.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -191,32 +205,19 @@ func handleConnectTunnel(w http.ResponseWriter, r *http.Request) {
 	}
 	bufrw.Flush()
 
-	netloc := r.URL.Host
-	internalIP, internalPort, err := net.SplitHostPort(netloc)
-	if err != nil {
-		internalIP = netloc
-		internalPort = "80"
-	}
+	// 双向复制 TCP 流量。因为 bufrw 包含已经缓冲的数据，所以在读取客户端数据时必须使用 bufrw.Reader。
+	errChan := make(chan error, 2)
+	go func() {
+		_, err := io.Copy(targetConn, bufrw.Reader)
+		errChan <- err
+	}()
+	go func() {
+		_, err := io.Copy(clientConn, targetConn)
+		errChan <- err
+	}()
 
-	// 持续读取已建立隧道内的明文 HTTP 请求
-	for {
-		req, err := http.ReadRequest(bufrw.Reader)
-		if err != nil {
-			if err != io.EOF {
-				fmt.Printf("[!] Tunnel read error: %v\n", err)
-			}
-			return
-		}
-
-		// 重构 Host 与 Port 信息
-		req.URL.Host = netloc
-		// 转发请求至 WebVPN 并在隧道中返回响应
-		processTunnelForward(req, bufrw.Writer, internalIP, internalPort)
-
-		if req.Close {
-			break
-		}
-	}
+	// 等待任意一端完成/出错
+	<-errChan
 }
 
 // processForward 处理标准的 HTTP 代理转发
@@ -251,12 +252,17 @@ func processForward(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var targetURL string
-	if strings.HasPrefix(actualPath, "/http/") || strings.HasPrefix(actualPath, "/http-") || strings.HasPrefix(actualPath, "/wengine-vpn/") {
+	baseParsed, _ := url.Parse(base)
+	
+	// 判断是否为直接访问 WebVPN 网关自身（例如网关首页或登录页）
+	if baseParsed != nil && internalIP == baseParsed.Hostname() {
+		targetURL = base + actualPath
+	} else if strings.HasPrefix(actualPath, "/http/") || strings.HasPrefix(actualPath, "/http-") || strings.HasPrefix(actualPath, "/wengine-vpn/") {
 		targetURL = base + actualPath
 	} else {
 		encryptedStr := EncryptHost(internalIP)
 		portSuffix := ""
-		if internalPort != "80" {
+		if internalPort != "80" && internalPort != "443" {
 			portSuffix = "-" + internalPort
 		}
 		targetURL = fmt.Sprintf("%s/http%s/%s%s", base, portSuffix, encryptedStr, actualPath)
@@ -309,6 +315,24 @@ func processForward(w http.ResponseWriter, r *http.Request) {
 	// 写回响应头至客户端
 	for k, vv := range resp.Header {
 		lowerK := strings.ToLower(k)
+		
+		// 拦截并重写 WebVPN 自身的重定向（例如 Cookie 失效时重定向到 /users/sign_in）
+		if lowerK == "location" {
+			for _, v := range vv {
+				// 如果重定向是根路径且不带 /http/ 或 /wengine-vpn/ 前缀，说明是网关系统自身的重定向（如登录页）
+				if strings.HasPrefix(v, "/") && !strings.HasPrefix(v, "/http") && !strings.HasPrefix(v, "/wengine-vpn") {
+					baseParsed, _ := url.Parse(base)
+					// 将其重写为绝对地址，让浏览器直接请求 WebVPN 网关
+					v = fmt.Sprintf("http://%s%s", baseParsed.Hostname(), v)
+				} else if strings.HasPrefix(v, "https://") {
+					// 降级所有的 HTTPS 绝对重定向为 HTTP，强制手机浏览器留在纯 HTTP 代理闭环中
+					v = strings.Replace(v, "https://", "http://", 1)
+				}
+				w.Header().Add(k, v)
+			}
+			continue
+		}
+
 		if lowerK != "content-length" && lowerK != "transfer-encoding" && lowerK != "content-encoding" && lowerK != "set-cookie" {
 			for _, v := range vv {
 				w.Header().Add(k, v)
@@ -320,6 +344,25 @@ func processForward(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		w.WriteHeader(http.StatusBadGateway)
 		return
+	}
+
+	// 对文本类的响应体进行 HTTPS 降级替换
+	contentType := resp.Header.Get("Content-Type")
+	lowerContentType := strings.ToLower(contentType)
+	if strings.Contains(lowerContentType, "text/") || strings.Contains(lowerContentType, "javascript") || strings.Contains(lowerContentType, "json") {
+		bodyStr := string(bodyBytes)
+		baseParsed, _ := url.Parse(base)
+		httpBase := fmt.Sprintf("http://%s", baseParsed.Hostname())
+		
+		// 替换常规 URL
+		bodyStr = strings.ReplaceAll(bodyStr, base, httpBase)
+		// 替换 JSON 转义 URL
+		bodyStr = strings.ReplaceAll(bodyStr, strings.ReplaceAll(base, "/", "\\/"), strings.ReplaceAll(httpBase, "/", "\\/"))
+		
+		// 兼容可能硬编码的 CAS 登录 HTTPS 地址
+		bodyStr = strings.ReplaceAll(bodyStr, "https://cas.guet.edu.cn", "http://cas.guet.edu.cn")
+		
+		bodyBytes = []byte(bodyStr)
 	}
 
 	w.Header().Set("Content-Length", fmt.Sprintf("%d", len(bodyBytes)))
@@ -349,12 +392,17 @@ func processTunnelForward(r *http.Request, writer *bufio.Writer, internalIP, int
 	}
 
 	var targetURL string
-	if strings.HasPrefix(actualPath, "/http/") || strings.HasPrefix(actualPath, "/http-") || strings.HasPrefix(actualPath, "/wengine-vpn/") {
+	baseParsed, _ := url.Parse(base)
+	
+	// 判断是否为直接访问 WebVPN 网关自身（例如网关首页或登录页）
+	if baseParsed != nil && internalIP == baseParsed.Hostname() {
+		targetURL = base + actualPath
+	} else if strings.HasPrefix(actualPath, "/http/") || strings.HasPrefix(actualPath, "/http-") || strings.HasPrefix(actualPath, "/wengine-vpn/") {
 		targetURL = base + actualPath
 	} else {
 		encryptedStr := EncryptHost(internalIP)
 		portSuffix := ""
-		if internalPort != "80" {
+		if internalPort != "80" && internalPort != "443" {
 			portSuffix = "-" + internalPort
 		}
 		targetURL = fmt.Sprintf("%s/http%s/%s%s", base, portSuffix, encryptedStr, actualPath)
@@ -397,7 +445,6 @@ func processTunnelForward(r *http.Request, writer *bufio.Writer, internalIP, int
 
 	rotateCookies(resp.Cookies())
 
-	// 写入响应状态行与响应头
 	_, _ = writer.WriteString(fmt.Sprintf("HTTP/1.1 %d %s\r\n", resp.StatusCode, http.StatusText(resp.StatusCode)))
 
 	bodyBytes, err := io.ReadAll(resp.Body)
@@ -405,8 +452,39 @@ func processTunnelForward(r *http.Request, writer *bufio.Writer, internalIP, int
 		return
 	}
 
+	// 对文本类的响应体进行 HTTPS 降级替换
+	contentType := resp.Header.Get("Content-Type")
+	lowerContentType := strings.ToLower(contentType)
+	if strings.Contains(lowerContentType, "text/") || strings.Contains(lowerContentType, "javascript") || strings.Contains(lowerContentType, "json") {
+		bodyStr := string(bodyBytes)
+		baseParsed, _ := url.Parse(base)
+		httpBase := fmt.Sprintf("http://%s", baseParsed.Hostname())
+		
+		bodyStr = strings.ReplaceAll(bodyStr, base, httpBase)
+		bodyStr = strings.ReplaceAll(bodyStr, strings.ReplaceAll(base, "/", "\\/"), strings.ReplaceAll(httpBase, "/", "\\/"))
+		bodyStr = strings.ReplaceAll(bodyStr, "https://cas.guet.edu.cn", "http://cas.guet.edu.cn")
+		
+		bodyBytes = []byte(bodyStr)
+	}
+
 	for k, vv := range resp.Header {
 		lowerK := strings.ToLower(k)
+		
+		// 拦截并重写 WebVPN 自身的重定向
+		if lowerK == "location" {
+			for _, v := range vv {
+				if strings.HasPrefix(v, "/") && !strings.HasPrefix(v, "/http") && !strings.HasPrefix(v, "/wengine-vpn") {
+					baseParsed, _ := url.Parse(base)
+					v = fmt.Sprintf("http://%s%s", baseParsed.Hostname(), v)
+				} else if strings.HasPrefix(v, "https://") {
+					// 降级所有的 HTTPS 重定向为 HTTP
+					v = strings.Replace(v, "https://", "http://", 1)
+				}
+				_, _ = writer.WriteString(fmt.Sprintf("%s: %s\r\n", k, v))
+			}
+			continue
+		}
+
 		if lowerK != "content-length" && lowerK != "transfer-encoding" && lowerK != "content-encoding" && lowerK != "set-cookie" {
 			for _, v := range vv {
 				_, _ = writer.WriteString(fmt.Sprintf("%s: %s\r\n", k, v))
@@ -511,6 +589,30 @@ func CasLoginStart(casLoginURL string, username string, password string, webvpnB
 	if status == "SUCCESS" {
 		// 如果无需二次验证直接登录成功，直接初始化本地代理状态
 		InitProxy(webvpnBaseURL, exec, userAgentStr)
+
+		// 必须拉取网关首页以激活 WebVPN 会话，并提取动态 AES 密钥
+		jar, _ := cookiejar.New(nil)
+		client := &http.Client{Jar: jar, Timeout: 10 * time.Second}
+		parsedURL, _ := url.Parse(webvpnBaseURL)
+		client.Jar.SetCookies(parsedURL, jar.Cookies(parsedURL))
+
+		req, _ := http.NewRequest("GET", webvpnBaseURL+"/portal", nil)
+		req.Header.Set("Cookie", exec)
+		req.Header.Set("User-Agent", userAgentStr)
+
+		resp, err := client.Do(req)
+		if err == nil {
+			defer resp.Body.Close()
+			bodyBytes, err := io.ReadAll(resp.Body)
+			if err == nil {
+				htmlContent := string(bodyBytes)
+				extractedKey := ExtractWebVpnAesKey(htmlContent)
+				if extractedKey != "wrdvpnisthebest!" {
+					SetAesKey(extractedKey)
+					fmt.Printf("[Auto Extract Key] 已成功从网关 Portal 动态提取非默认密钥: %s\n", extractedKey)
+				}
+			}
+		}
 	}
 	return &LoginResult{
 		Status:    status,
@@ -537,31 +639,29 @@ func CasLoginSubmitMfa(execution string, smsCode string, trustDevice bool, remem
 	webvpnCookie = cookie
 	stateMu.Unlock()
 
-	// 异步自动拉取网关首页解析动态秘钥
-	go func() {
-		jar, _ := cookiejar.New(nil)
-		client := &http.Client{Jar: jar, Timeout: 10 * time.Second}
-		parsedURL, _ := url.Parse(mfaBaseURL)
-		client.Jar.SetCookies(parsedURL, jar.Cookies(parsedURL))
+	// 同步拉取网关首页解析动态秘钥，同时激活 WebVPN Session
+	jar, _ := cookiejar.New(nil)
+	client := &http.Client{Jar: jar, Timeout: 10 * time.Second}
+	parsedURL, _ := url.Parse(mfaBaseURL)
+	client.Jar.SetCookies(parsedURL, jar.Cookies(parsedURL))
 
-		req, _ := http.NewRequest("GET", mfaBaseURL+"/portal", nil)
-		req.Header.Set("Cookie", cookie)
-		req.Header.Set("User-Agent", userAgent)
+	req, _ := http.NewRequest("GET", mfaBaseURL+"/portal", nil)
+	req.Header.Set("Cookie", cookie)
+	req.Header.Set("User-Agent", userAgent)
 
-		resp, err := client.Do(req)
+	resp, err := client.Do(req)
+	if err == nil {
+		defer resp.Body.Close()
+		bodyBytes, err := io.ReadAll(resp.Body)
 		if err == nil {
-			defer resp.Body.Close()
-			bodyBytes, err := io.ReadAll(resp.Body)
-			if err == nil {
-				htmlContent := string(bodyBytes)
-				extractedKey := ExtractWebVpnAesKey(htmlContent)
-				if extractedKey != "wrdvpnisthebest!" {
-					SetAesKey(extractedKey)
-					fmt.Printf("[MFA Auto Extract Key] 已成功从网关 Portal 动态提取非默认密钥: %s\n", extractedKey)
-				}
+			htmlContent := string(bodyBytes)
+			extractedKey := ExtractWebVpnAesKey(htmlContent)
+			if extractedKey != "wrdvpnisthebest!" {
+				SetAesKey(extractedKey)
+				fmt.Printf("[MFA Auto Extract Key] 已成功从网关 Portal 动态提取非默认密钥: %s\n", extractedKey)
 			}
 		}
-	}()
+	}
 
 	return cookie, nil
 }

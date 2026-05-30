@@ -1,5 +1,7 @@
 package io.github.stevenwin818.wenginetunnel
 
+import android.app.NotificationManager
+import android.content.Context
 import android.content.Intent
 import android.net.VpnService
 import android.os.ParcelFileDescriptor
@@ -13,6 +15,7 @@ class WebVpnService : VpnService() {
     private val executorService: ExecutorService = Executors.newFixedThreadPool(2)
     private lateinit var notificationHelper: NotificationHelper
     private var isRunning = false
+    private val notificationManager by lazy { getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager }
 
     override fun onCreate() {
         super.onCreate()
@@ -38,6 +41,7 @@ class WebVpnService : VpnService() {
     private fun startVpn(config: ProxyConfig, cookie: String) {
         if (isRunning) return
         isRunning = true
+        VpnStateManager.updateState(VpnStateManager.VpnState.CONNECTING)
 
         // 1. 初始化 Go 核心
         try {
@@ -68,38 +72,29 @@ class WebVpnService : VpnService() {
             // 根据配置实现分流逻辑
             when (config.proxyMode) {
                 ProxyMode.ALL -> {
-                    // 全局模式：拦截所有流量 (0.0.0.0/0)
-                    builder.addRoute("0.0.0.0", 0)
+                    // 占位路由：仅拦截发往一个绝对不会用到的内网 IP 的流量，以此维持 VPN 存活
+                    // 真实流量劫持全部依赖下方的 setHttpProxy
+                    builder.addRoute("10.255.255.254", 32)
+                    // 排除应用自身，防止死循环
+                    builder.addDisallowedApplication(packageName)
                 }
                 ProxyMode.BY_APP -> {
-                    // 按应用代理：只有选中的 App 流量进入 VPN
-                    config.allowedApps.forEach { packageName ->
-                        try {
-                            builder.addAllowedApplication(packageName)
-                        } catch (e: Exception) {
-                            Log.e("WebVpnService", "Package not found: $packageName")
+                    builder.addRoute("10.255.255.254", 32)
+                    config.allowedApps.forEach { appPackageName ->
+                        if (appPackageName != packageName) {
+                            try {
+                                builder.addAllowedApplication(appPackageName)
+                            } catch (e: Exception) {
+                                Log.e("WebVpnService", "Package not found: $appPackageName")
+                            }
                         }
                     }
-                    // 在此模式下，仍然需要路由支撑，通常添加全路由但仅限特定 App
-                    builder.addRoute("0.0.0.0", 0)
                 }
                 ProxyMode.BY_IP -> {
-                    // 按 IP 段代理：只有目标地址在白名单内的 IP 流量才进入 VPN
-                    config.allowedIps.forEach { cidr ->
-                        try {
-                            val parts = cidr.split("/")
-                            val ip = parts[0]
-                            val mask = if (parts.size > 1) parts[1].toInt() else 32
-                            builder.addRoute(ip, mask)
-                        } catch (e: Exception) {
-                            Log.e("WebVpnService", "Invalid CIDR: $cidr")
-                        }
-                    }
+                    // BY_IP 模式在纯 HTTP 代理下非常难实现，暂时移除此功能
+                    // 以后引入了 tun2socks 才能真正实现 IP 段的底层劫持
                 }
             }
-
-            // 排除应用自身，防止死循环
-            builder.addDisallowedApplication(packageName)
 
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
                 builder.setHttpProxy(android.net.ProxyInfo.buildDirectProxy("127.0.0.1", config.localProxyPort))
@@ -111,6 +106,11 @@ class WebVpnService : VpnService() {
             vpnInterface = builder.establish()
             Log.i("WebVpnService", "VPN Interface established with mode: ${config.proxyMode}")
 
+            // 关键：连接成功后更新状态，并刷新通知栏
+            VpnStateManager.updateState(VpnStateManager.VpnState.CONNECTED)
+            val connectedNotification = notificationHelper.createNotification("WebVPN 已连接运行中")
+            notificationManager.notify(NotificationHelper.NOTIFICATION_ID, connectedNotification)
+
         } catch (e: Exception) {
             Log.e("WebVpnService", "Establish TUN failed", e)
             stopVpn()
@@ -119,18 +119,35 @@ class WebVpnService : VpnService() {
 
     private fun stopVpn() {
         isRunning = false
+        
         try {
             Webvpncore.stopProxy()
+        } catch (t: Throwable) {
+            Log.e("WebVpnService", "Stop Go proxy failed", t)
+        }
+
+        try {
             vpnInterface?.close()
             vpnInterface = null
-        } catch (e: Exception) {
-            Log.e("WebVpnService", "Stop VPN failed", e)
+        } catch (t: Throwable) {
+            Log.e("WebVpnService", "Close VPN interface failed", t)
         }
-        stopForeground(STOP_FOREGROUND_REMOVE)
+
+        // 关键：更新全局状态，撤销前台通知
+        VpnStateManager.updateState(VpnStateManager.VpnState.DISCONNECTED)
+        
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } else {
+            @Suppress("DEPRECATION")
+            stopForeground(true)
+        }
+        
         stopSelf()
     }
 
     override fun onDestroy() {
+        stopVpn() // 确保 Service 被系统杀死时也会断开
         super.onDestroy()
         executorService.shutdownNow()
     }

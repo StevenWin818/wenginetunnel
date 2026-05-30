@@ -2,6 +2,7 @@ package webvpncore
 
 import (
 	"context"
+	"crypto/md5"
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
@@ -22,6 +23,7 @@ var (
 	mfaClient      *http.Client
 	mfaCasLoginURL string
 	mfaBaseURL     string
+	mfaUsername    string
 )
 
 // 快速从 HTML 输入标签中解析指定 ID 或 Name 的 value 属性
@@ -86,6 +88,59 @@ func newFingerprintTransport() http.RoundTripper {
 	return tr
 }
 
+// 根据用户名生成唯一的 32 位大写 MD5 浏览器设备指纹
+func getBrowserFingerprint(username string) string {
+	h := md5.New()
+	h.Write([]byte(username + "_guet_device_fingerprint"))
+	return strings.ToUpper(hex.EncodeToString(h.Sum(nil)))
+}
+
+// 模拟网页 JS 异步向服务器发送并关联浏览器设备指纹（BFP）
+func sendBrowserFingerprint(client *http.Client, loginURL string, username string) {
+	baseAuthPath := strings.Split(loginURL, "/login")[0]
+	bfp := getBrowserFingerprint(username)
+	timestamp := time.Now().UnixNano() / int64(time.Millisecond)
+
+	// 从 loginURL 自动检测并提取 vpn-xxxx 网关代理参数
+	var vpnParam string
+	parsed, err := url.Parse(loginURL)
+	if err == nil {
+		for k := range parsed.Query() {
+			if strings.HasPrefix(k, "vpn-") {
+				vpnParam = k
+				break
+			}
+		}
+	}
+
+	// 拼接并向 /bfp/info 投递指纹以绑定 session
+	bfpURL := fmt.Sprintf("%s/bfp/info?bfp=%s&_=%d", baseAuthPath, bfp, timestamp)
+	if vpnParam != "" {
+		bfpURL = fmt.Sprintf("%s/bfp/info?%s&bfp=%s&_=%d", baseAuthPath, vpnParam, bfp, timestamp)
+	}
+
+	fmt.Printf("[BFP] 发送浏览器设备指纹关联请求: %s\n", bfpURL)
+
+	req, err := http.NewRequest("GET", bfpURL, nil)
+	if err != nil {
+		return
+	}
+
+	// 配置与全量登录完全一致的 HTTP Header
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Mobile Safari/537.36 EdgA/148.0.0.0")
+	req.Header.Set("Accept", "application/json, text/javascript, */*; q=0.01")
+	req.Header.Set("X-Requested-With", "XMLHttpRequest")
+	req.Header.Set("Referer", loginURL)
+
+	resp, err := client.Do(req)
+	if err == nil {
+		defer resp.Body.Close()
+		fmt.Printf("[BFP] 浏览器设备指纹发送成功，状态码: %d\n", resp.StatusCode)
+	} else {
+		fmt.Printf("[BFP] 浏览器设备指纹发送失败: %v\n", err)
+	}
+}
+
 // CAS 统一身份认证结果
 type CasLoginResult struct {
 	CookieString string // 登录成功后获取的所有会话 Cookie 字符串
@@ -130,8 +185,14 @@ func PerformCasLogin(loginURL string, username string, password string) (*CasLog
 	}
 	htmlContent := string(bodyBytes)
 
+	// 注册浏览器设备指纹以将当前会话与设备指纹绑定，支持可信设备标记
+	sendBrowserFingerprint(client, loginURL, username)
+
 	execution := FindInputValueByID(htmlContent, "execution")
 	pwdEncryptSalt := FindInputValueByID(htmlContent, "pwdEncryptSalt")
+	if pwdEncryptSalt == "" {
+		pwdEncryptSalt = FindInputValueByID(htmlContent, "pwdDefaultEncryptSalt")
+	}
 
 	if execution == "" {
 		return nil, fmt.Errorf("解析 CAS 关键参数 execution 失败")
@@ -263,7 +324,7 @@ func performCasLoginStart(loginURL string, username string, password string, web
 				initialFinalURL := resp.Request.URL.String()
 
 				// 如果带有 Cookie 的初始访问直接跳转出了登录页，说明免密生效
-				if !strings.Contains(initialFinalURL, "authserver/login") {
+				if !strings.Contains(initialFinalURL, "authserver/login") && !strings.Contains(initialFinalURL, "/users/sign_in") && !strings.Contains(initialFinalURL, "/login") && !strings.Contains(initialFinalURL, "cas_login") {
 					fmt.Printf("[免密直达] 本地持久化 Cookie 有效，直接跳过认证！目标 URL: %s\n", initialFinalURL)
 
 					// 提取并更新 Cookie
@@ -277,10 +338,17 @@ func performCasLoginStart(loginURL string, username string, password string, web
 						}
 					}
 					var cookiePairs []string
+					hasTicket := false
 					for _, c := range cookieMap {
 						cookiePairs = append(cookiePairs, fmt.Sprintf("%s=%s", c.Name, c.Value))
+						if strings.Contains(c.Name, "wengine_vpn_ticket") {
+							hasTicket = true
+						}
 					}
-					return "SUCCESS", strings.Join(cookiePairs, "; "), nil
+					// 只有提取到 WebVPN ticket 且未进入错误重定向页，才算是真正的 FAST-PATH 成功
+					if hasTicket {
+						return "SUCCESS", strings.Join(cookiePairs, "; "), nil
+					}
 				}
 				fmt.Printf("[免密失效] Cookie 已过期或失效，自动回退到密码/MFA 登录流程...\n")
 			}
@@ -311,6 +379,7 @@ func performCasLoginStart(loginURL string, username string, password string, web
 	}
 	mfaCasLoginURL = loginURL
 	mfaBaseURL = webvpnBaseURL
+	mfaUsername = username
 
 	// 1. 发起 GET 请求访问 CAS 登录页，提取必要隐藏表单参数
 	getReq, err := http.NewRequest("GET", loginURL, nil)
@@ -334,8 +403,14 @@ func performCasLoginStart(loginURL string, username string, password string, web
 	}
 	htmlContent := string(bodyBytes)
 
+	// 注册浏览器设备指纹以将当前会话与设备指纹绑定，支持可信设备标记
+	sendBrowserFingerprint(mfaClient, loginURL, username)
+
 	execution := FindInputValueByID(htmlContent, "execution")
 	pwdEncryptSalt := FindInputValueByID(htmlContent, "pwdEncryptSalt")
+	if pwdEncryptSalt == "" {
+		pwdEncryptSalt = FindInputValueByID(htmlContent, "pwdDefaultEncryptSalt")
+	}
 
 	if execution == "" {
 		return "", "", fmt.Errorf("解析 CAS 关键参数 execution 失败")
@@ -475,9 +550,14 @@ func PerformCasLoginSubmitMfa(execution string, smsCode string, trustDevice bool
 	}
 
 	baseAuthPath := strings.Split(mfaCasLoginURL, "/login")[0]
-	// 构造金智教育 CAS 提交验证码的 API 端点 /authserver/reAuthCheck/reAuthSubmit.do
+	// 构造金智教育 CAS 提交验证码 of API 端点 /authserver/reAuthCheck/reAuthSubmit.do
 	submitURL := fmt.Sprintf("%s/reAuthCheck/reAuthSubmit.do", baseAuthPath)
 	fmt.Printf("[MFA-Phase2] 正在投递二次认证短信码至: %s\n", submitURL)
+
+	// 在提交 2FA 验证码前发送并重新绑定一次浏览器指纹，保证设备可信关系顺利写入服务器数据库
+	if mfaUsername != "" {
+		sendBrowserFingerprint(mfaClient, mfaCasLoginURL, mfaUsername)
+	}
 
 	// 1. 构建表单参数，融入可信设备与 7 天免密勾选
 	formData := url.Values{}

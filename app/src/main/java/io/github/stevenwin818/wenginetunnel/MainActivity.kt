@@ -6,6 +6,8 @@ import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -38,11 +40,27 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.launch
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.clickable
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.ui.viewinterop.AndroidView
+import android.widget.ImageView
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import androidx.compose.foundation.layout.size
 
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
@@ -88,6 +106,27 @@ class MainActivity : ComponentActivity() {
                 var showMfaDialog by remember { mutableStateOf(false) }
                 var mfaExecution by remember { mutableStateOf("") }
 
+                val vpnLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.StartActivityForResult()
+                ) { result ->
+                    if (result.resultCode == RESULT_OK) {
+                        Toast.makeText(this@MainActivity, "VPN 权限已获取，请再次点击连接", Toast.LENGTH_SHORT).show()
+                    }
+                }
+
+                val launchVpn = { cookie: String ->
+                    val intent = VpnService.prepare(this@MainActivity)
+                    if (intent != null) {
+                        vpnLauncher.launch(intent)
+                    } else {
+                        val serviceIntent = Intent(this@MainActivity, WebVpnService::class.java).apply {
+                            putExtra("config", config)
+                            putExtra("cookie", cookie)
+                        }
+                        startForegroundService(serviceIntent)
+                    }
+                }
+
                 Scaffold(
                     bottomBar = {
                         NavigationBar {
@@ -117,7 +156,7 @@ class MainActivity : ComponentActivity() {
                                     lifecycleScope.launch {
                                         val casUrl = config.casLoginUrl
                                         when (val result = loginManager.login(config.webvpnBaseUrl, casUrl, user, pass)) {
-                                            is LoginResult.Success -> startVpnService(config, result.cookie)
+                                            is LoginResult.Success -> launchVpn(result.cookie)
                                             is LoginResult.MfaRequired -> {
                                                 mfaExecution = result.execution
                                                 showMfaDialog = true
@@ -127,10 +166,8 @@ class MainActivity : ComponentActivity() {
                                     }
                                 },
                                 onDisconnect = {
-                                    val serviceIntent = Intent(this@MainActivity, WebVpnService::class.java).apply {
-                                        action = "STOP"
-                                    }
-                                    startService(serviceIntent)
+                                    val serviceIntent = Intent(this@MainActivity, WebVpnService::class.java)
+                                    stopService(serviceIntent)
                                 }
                             )
                             1 -> SplitSettingsScreen(
@@ -144,19 +181,19 @@ class MainActivity : ComponentActivity() {
                         MfaDialog(
                             onDismiss = { showMfaDialog = false },
                             onSendSms = {
-                                lifecycleScope.launch {
-                                    val user = securityManager.getUsername() ?: ""
-                                    if (loginManager.sendSms(user)) {
-                                        Toast.makeText(this@MainActivity, "验证码已发送", Toast.LENGTH_SHORT).show()
-                                    }
+                                val user = securityManager.getUsername() ?: ""
+                                val success = loginManager.sendSms(user)
+                                if (success) {
+                                    Toast.makeText(this@MainActivity, "验证码已发送", Toast.LENGTH_SHORT).show()
                                 }
+                                success
                             },
                             onSubmit = { code ->
                                 lifecycleScope.launch {
                                     when (val result = loginManager.submitMfa(mfaExecution, code)) {
                                         is LoginResult.Success -> {
                                             showMfaDialog = false
-                                            startVpnService(config, result.cookie)
+                                            launchVpn(result.cookie)
                                         }
                                         is LoginResult.Error -> Toast.makeText(this@MainActivity, result.message, Toast.LENGTH_LONG).show()
                                         else -> {}
@@ -170,28 +207,6 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun startVpnService(config: ProxyConfig, cookie: String) {
-        val intent = VpnService.prepare(this)
-        if (intent != null) {
-            @Suppress("DEPRECATION")
-            startActivityForResult(intent, 100)
-        } else {
-            val serviceIntent = Intent(this, WebVpnService::class.java).apply {
-                putExtra("config", config)
-                putExtra("cookie", cookie)
-            }
-            startForegroundService(serviceIntent)
-        }
-    }
-
-    @Deprecated("Deprecated in Java")
-    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        @Suppress("DEPRECATION")
-        super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == 100 && resultCode == RESULT_OK) {
-            Toast.makeText(this, "VPN 权限已获取，请再次点击连接", Toast.LENGTH_SHORT).show()
-        }
-    }
 }
 
 @OptIn(ExperimentalComposeUiApi::class)
@@ -204,9 +219,23 @@ fun LoginScreen(config: ProxyConfig, initialUser: String, initialPass: String, o
     val autofill = LocalAutofill.current
     val autofillTree = LocalAutofillTree.current
 
+    val vpnState by VpnStateManager.vpnState.collectAsState()
+
     Column(modifier = Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.Center) {
         Text("WRD-Pass", style = MaterialTheme.typography.headlineLarge)
-        Spacer(modifier = Modifier.height(24.dp))
+        Spacer(modifier = Modifier.height(8.dp))
+
+        Text(
+            text = when (vpnState) {
+                VpnStateManager.VpnState.DISCONNECTED -> "当前状态：未连接"
+                VpnStateManager.VpnState.CONNECTING -> "当前状态：连接中..."
+                VpnStateManager.VpnState.CONNECTED -> "当前状态：已连接 🟢"
+            },
+            color = if (vpnState == VpnStateManager.VpnState.CONNECTED) Color(0xFF4CAF50) else Color.Gray,
+            style = MaterialTheme.typography.bodyMedium
+        )
+
+        Spacer(modifier = Modifier.height(16.dp))
         
         TextField(
             value = config.webvpnBaseUrl, 
@@ -269,11 +298,19 @@ fun LoginScreen(config: ProxyConfig, initialUser: String, initialPass: String, o
         Spacer(modifier = Modifier.height(24.dp))
         
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            Button(onClick = { onConnect(user, pass) }, modifier = Modifier.weight(1f)) {
+            Button(
+                onClick = { onConnect(user, pass) },
+                enabled = vpnState == VpnStateManager.VpnState.DISCONNECTED,
+                modifier = Modifier.weight(1f)
+            ) {
                 Text("连接")
             }
             Spacer(modifier = Modifier.width(16.dp))
-            Button(onClick = { onDisconnect() }, modifier = Modifier.weight(1f)) {
+            Button(
+                onClick = { onDisconnect() },
+                enabled = vpnState != VpnStateManager.VpnState.DISCONNECTED,
+                modifier = Modifier.weight(1f)
+            ) {
                 Text("断开")
             }
         }
@@ -281,12 +318,37 @@ fun LoginScreen(config: ProxyConfig, initialUser: String, initialPass: String, o
 }
 
 @Composable
+fun DrawableIcon(drawable: android.graphics.drawable.Drawable, modifier: Modifier = Modifier) {
+    AndroidView(
+        factory = { context ->
+            ImageView(context).apply {
+                setImageDrawable(drawable)
+            }
+        },
+        modifier = modifier
+    )
+}
+
+@Composable
 fun SplitSettingsScreen(config: ProxyConfig, onConfigChange: (ProxyConfig) -> Unit) {
+    val context = LocalContext.current
+    var appList by remember { mutableStateOf<List<AppInfo>>(emptyList()) }
+    var isLoading by remember { mutableStateOf(false) }
+    var searchQuery by remember { mutableStateOf("") }
+
+    LaunchedEffect(Unit) {
+        isLoading = true
+        withContext(Dispatchers.IO) {
+            appList = AppUtils.getInstalledApps(context)
+        }
+        isLoading = false
+    }
+
     Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
         Text("分流配置", style = MaterialTheme.typography.titleLarge)
         Spacer(modifier = Modifier.height(16.dp))
         
-        Text("代理模式")
+        Text("代理模式", style = MaterialTheme.typography.titleMedium)
         Row(verticalAlignment = Alignment.CenterVertically) {
             RadioButton(selected = config.proxyMode == ProxyMode.ALL, onClick = { onConfigChange(config.copy(proxyMode = ProxyMode.ALL)) })
             Text("全局")
@@ -299,21 +361,122 @@ fun SplitSettingsScreen(config: ProxyConfig, onConfigChange: (ProxyConfig) -> Un
         }
 
         Spacer(modifier = Modifier.height(16.dp))
-        Text("名单 (包名/CIDR，每行一个)")
-        TextField(
-            value = config.allowedApps.joinToString("\n"),
-            onValueChange = { 
-                val list = it.split("\n").filter { s -> s.isNotBlank() }
-                onConfigChange(config.copy(allowedApps = list))
-            },
-            modifier = Modifier.fillMaxWidth().weight(1f)
-        )
+
+        when (config.proxyMode) {
+            ProxyMode.ALL -> {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "全局代理模式下，系统所有应用程序的流量都将被代理（通过系统 HTTP 代理）。",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = Color.Gray,
+                        modifier = Modifier.padding(16.dp)
+                    )
+                }
+            }
+            ProxyMode.BY_APP -> {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("请勾选需要代理的应用程序：", style = MaterialTheme.typography.titleMedium)
+                    Spacer(modifier = Modifier.height(8.dp))
+                    
+                    // Search Bar
+                    TextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        label = { Text("搜索应用或包名") },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    if (isLoading) {
+                        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            CircularProgressIndicator()
+                        }
+                    } else {
+                        val filteredApps = remember(appList, searchQuery) {
+                            appList.filter {
+                                it.name.contains(searchQuery, ignoreCase = true) ||
+                                it.packageName.contains(searchQuery, ignoreCase = true)
+                            }
+                        }
+
+                        LazyColumn(modifier = Modifier.fillMaxSize()) {
+                            items(filteredApps) { app ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            val newList = if (config.allowedApps.contains(app.packageName)) {
+                                                config.allowedApps - app.packageName
+                                            } else {
+                                                config.allowedApps + app.packageName
+                                            }
+                                            onConfigChange(config.copy(allowedApps = newList))
+                                        }
+                                        .padding(vertical = 8.dp, horizontal = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    DrawableIcon(
+                                        drawable = app.icon,
+                                        modifier = Modifier.size(40.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(12.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(text = app.name, style = MaterialTheme.typography.bodyLarge)
+                                        Text(text = app.packageName, style = MaterialTheme.typography.bodySmall, color = Color.Gray)
+                                    }
+                                    Checkbox(
+                                        checked = config.allowedApps.contains(app.packageName),
+                                        onCheckedChange = { checked ->
+                                            val newList = if (checked) {
+                                                config.allowedApps + app.packageName
+                                            } else {
+                                                config.allowedApps - app.packageName
+                                            }
+                                            onConfigChange(config.copy(allowedApps = newList))
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ProxyMode.BY_IP -> {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("名单 (CIDR IP段，每行一个)：", style = MaterialTheme.typography.titleMedium)
+                    Spacer(modifier = Modifier.height(8.dp))
+                    TextField(
+                        value = config.allowedIps.joinToString("\n"),
+                        onValueChange = { 
+                            val list = it.split("\n").filter { s -> s.isNotBlank() }
+                            onConfigChange(config.copy(allowedIps = list))
+                        },
+                        modifier = Modifier.fillMaxWidth().weight(1f)
+                    )
+                }
+            }
+        }
     }
 }
 
 @Composable
-fun MfaDialog(onDismiss: () -> Unit, onSendSms: () -> Unit, onSubmit: (String) -> Unit) {
+fun MfaDialog(onDismiss: () -> Unit, onSendSms: suspend () -> Boolean, onSubmit: (String) -> Unit) {
     var code by remember { mutableStateOf("") }
+    var countdown by remember { mutableIntStateOf(0) }
+    val coroutineScope = rememberCoroutineScope()
+
+    LaunchedEffect(countdown) {
+        if (countdown > 0) {
+            delay(1000L)
+            countdown -= 1
+        }
+    }
+
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("安全验证") },
@@ -323,7 +486,23 @@ fun MfaDialog(onDismiss: () -> Unit, onSendSms: () -> Unit, onSubmit: (String) -
                 Spacer(modifier = Modifier.height(8.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     TextField(value = code, onValueChange = { code = it }, label = { Text("验证码") }, modifier = Modifier.weight(1f))
-                    Button(onClick = onSendSms, modifier = Modifier.padding(start = 8.dp)) { Text("获取") }
+                    Button(
+                        onClick = {
+                            coroutineScope.launch {
+                                if (onSendSms()) {
+                                    countdown = 120
+                                }
+                            }
+                        },
+                        enabled = countdown == 0,
+                        modifier = Modifier.padding(start = 8.dp)
+                    ) {
+                        if (countdown > 0) {
+                            Text("${countdown}s")
+                        } else {
+                            Text("获取")
+                        }
+                    }
                 }
             }
         },
