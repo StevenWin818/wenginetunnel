@@ -1,7 +1,6 @@
 package webvpncore
 
 import (
-	"bufio"
 	"crypto/aes"
 	"crypto/cipher"
 	"encoding/hex"
@@ -277,24 +276,56 @@ func processForward(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 复制并过滤请求头
-	req.Header.Set("Cookie", cookie)
-	req.Header.Set("User-Agent", ua)
-	req.Header.Set("Referer", base+"/")
-	req.Header.Set("Accept", "*/*")
-	req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9")
-
+	// 复制客户端所有的原始请求头，保留 Token、X-Requested-With 等各种 API 认证必需的头
 	for k, vv := range r.Header {
 		lowerK := strings.ToLower(k)
-		if lowerK == "content-type" || lowerK == "authorization" || lowerK == "x-requested-with" || lowerK == "accept" {
+		// 剔除可能导致 POST 异常或冲突的 hop-by-hop 和特殊请求头
+		// 强制剔除 accept-encoding，防止后端返回 gzip/br 压缩数据导致我们在替换字符串时破坏二进制数据（从而出现乱码）
+		if lowerK != "content-length" && lowerK != "host" && lowerK != "connection" && lowerK != "proxy-connection" && lowerK != "accept-encoding" {
 			req.Header[k] = vv
 		}
 	}
 
-	// 剔除可能导致 POST /Token 报 400 错误的冲突代理头
-	for _, conflictKey := range []string{"content-length", "host", "connection", "proxy-connection"} {
-		req.Header.Del(conflictKey)
+	// 合并 Cookie：保留浏览器自身的 Cookie（如前端 JS 写入的 JWTUser 等），并追加 WebVPN 的认证 Cookie
+	browserCookie := r.Header.Get("Cookie")
+	if browserCookie != "" {
+		// 为了防止浏览器发送的过期 wengine_vpn_ticket 或冲突 Cookie 导致后端认证失败，我们需要去重
+		// 解析代理内部的 WebVPN Cookie 键名
+		proxyKeys := make(map[string]bool)
+		for _, part := range strings.Split(cookie, ";") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			kv := strings.SplitN(part, "=", 2)
+			if len(kv) > 0 {
+				proxyKeys[kv[0]] = true
+			}
+		}
+
+		// 遍历浏览器的 Cookie，仅保留代理中没有的 Cookie
+		var finalCookies []string
+		for _, part := range strings.Split(browserCookie, ";") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			kv := strings.SplitN(part, "=", 2)
+			if len(kv) > 0 && !proxyKeys[kv[0]] {
+				finalCookies = append(finalCookies, part)
+			}
+		}
+
+		// 追加代理的最新有效 Cookie
+		finalCookies = append(finalCookies, cookie)
+		req.Header.Set("Cookie", strings.Join(finalCookies, "; "))
+	} else {
+		req.Header.Set("Cookie", cookie)
 	}
+
+	// 覆写少部分强制要求的请求头
+	req.Header.Set("User-Agent", ua)
+	req.Header.Set("Referer", base+"/")
 
 	fmt.Printf("[Debug Forward Req] Cookie passed: %s\n", req.Header.Get("Cookie"))
 
@@ -370,131 +401,6 @@ func processForward(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(bodyBytes)
 }
 
-// 处理从 CONNECT 隧道中解密提取的请求并写入响应
-func processTunnelForward(r *http.Request, writer *bufio.Writer, internalIP, internalPort string) {
-	// 局域网过滤，拦截本地流量
-	if strings.HasPrefix(internalIP, "192.168.") || internalIP == "127.0.0.1" || internalIP == "localhost" {
-		_, _ = writer.WriteString("HTTP/1.1 404 Not Found\r\n\r\n")
-		_ = writer.Flush()
-		return
-	}
-
-	stateMu.RLock()
-	base := webvpnBase
-	cookie := webvpnCookie
-	ua := userAgent
-	client := httpClient
-	stateMu.RUnlock()
-
-	actualPath := r.URL.Path
-	if r.URL.RawQuery != "" {
-		actualPath += "?" + r.URL.RawQuery
-	}
-
-	var targetURL string
-	baseParsed, _ := url.Parse(base)
-	
-	// 判断是否为直接访问 WebVPN 网关自身（例如网关首页或登录页）
-	if baseParsed != nil && internalIP == baseParsed.Hostname() {
-		targetURL = base + actualPath
-	} else if strings.HasPrefix(actualPath, "/http/") || strings.HasPrefix(actualPath, "/http-") || strings.HasPrefix(actualPath, "/wengine-vpn/") {
-		targetURL = base + actualPath
-	} else {
-		encryptedStr := EncryptHost(internalIP)
-		portSuffix := ""
-		if internalPort != "80" && internalPort != "443" {
-			portSuffix = "-" + internalPort
-		}
-		targetURL = fmt.Sprintf("%s/http%s/%s%s", base, portSuffix, encryptedStr, actualPath)
-	}
-
-	fmt.Printf("[Tunnel Forward] %s:%s%s -> %s\n", internalIP, internalPort, actualPath, targetURL)
-
-	req, err := http.NewRequest(r.Method, targetURL, r.Body)
-	if err != nil {
-		_, _ = writer.WriteString("HTTP/1.1 502 Bad Gateway\r\n\r\n")
-		_ = writer.Flush()
-		return
-	}
-
-	req.Header.Set("Cookie", cookie)
-	req.Header.Set("User-Agent", ua)
-	req.Header.Set("Referer", base+"/")
-	req.Header.Set("Accept", "*/*")
-	req.Header.Set("Accept-Language", "zh-CN,zh;q=0.9")
-
-	for k, vv := range r.Header {
-		lowerK := strings.ToLower(k)
-		if lowerK == "content-type" || lowerK == "authorization" || lowerK == "x-requested-with" || lowerK == "accept" {
-			req.Header[k] = vv
-		}
-	}
-
-	for _, conflictKey := range []string{"content-length", "host", "connection", "proxy-connection"} {
-		req.Header.Del(conflictKey)
-	}
-
-	resp, err := client.Do(req)
-	if err != nil {
-		fmt.Printf("[!] Tunnel Forward exception: %v\n", err)
-		_, _ = writer.WriteString("HTTP/1.1 502 Bad Gateway\r\n\r\n")
-		_ = writer.Flush()
-		return
-	}
-	defer resp.Body.Close()
-
-	rotateCookies(resp.Cookies())
-
-	_, _ = writer.WriteString(fmt.Sprintf("HTTP/1.1 %d %s\r\n", resp.StatusCode, http.StatusText(resp.StatusCode)))
-
-	bodyBytes, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return
-	}
-
-	// 对文本类的响应体进行 HTTPS 降级替换
-	contentType := resp.Header.Get("Content-Type")
-	lowerContentType := strings.ToLower(contentType)
-	if strings.Contains(lowerContentType, "text/") || strings.Contains(lowerContentType, "javascript") || strings.Contains(lowerContentType, "json") {
-		bodyStr := string(bodyBytes)
-		baseParsed, _ := url.Parse(base)
-		httpBase := fmt.Sprintf("http://%s", baseParsed.Hostname())
-		
-		bodyStr = strings.ReplaceAll(bodyStr, base, httpBase)
-		bodyStr = strings.ReplaceAll(bodyStr, strings.ReplaceAll(base, "/", "\\/"), strings.ReplaceAll(httpBase, "/", "\\/"))
-		bodyStr = strings.ReplaceAll(bodyStr, "https://cas.guet.edu.cn", "http://cas.guet.edu.cn")
-		
-		bodyBytes = []byte(bodyStr)
-	}
-
-	for k, vv := range resp.Header {
-		lowerK := strings.ToLower(k)
-		
-		// 拦截并重写 WebVPN 自身的重定向
-		if lowerK == "location" {
-			for _, v := range vv {
-				if strings.HasPrefix(v, "/") && !strings.HasPrefix(v, "/http") && !strings.HasPrefix(v, "/wengine-vpn") {
-					baseParsed, _ := url.Parse(base)
-					v = fmt.Sprintf("http://%s%s", baseParsed.Hostname(), v)
-				} else if strings.HasPrefix(v, "https://") {
-					// 降级所有的 HTTPS 重定向为 HTTP
-					v = strings.Replace(v, "https://", "http://", 1)
-				}
-				_, _ = writer.WriteString(fmt.Sprintf("%s: %s\r\n", k, v))
-			}
-			continue
-		}
-
-		if lowerK != "content-length" && lowerK != "transfer-encoding" && lowerK != "content-encoding" && lowerK != "set-cookie" {
-			for _, v := range vv {
-				_, _ = writer.WriteString(fmt.Sprintf("%s: %s\r\n", k, v))
-			}
-		}
-	}
-	_, _ = writer.WriteString(fmt.Sprintf("Content-Length: %d\r\n\r\n", len(bodyBytes)))
-	_, _ = writer.Write(bodyBytes)
-	_ = writer.Flush()
-}
 
 // 解析并合并响应中的 Set-Cookie 票据
 func rotateCookies(cookies []*http.Cookie) {

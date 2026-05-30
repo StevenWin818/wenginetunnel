@@ -166,8 +166,10 @@ class MainActivity : ComponentActivity() {
                                     }
                                 },
                                 onDisconnect = {
-                                    val serviceIntent = Intent(this@MainActivity, WebVpnService::class.java)
-                                    stopService(serviceIntent)
+                                    val serviceIntent = Intent(this@MainActivity, WebVpnService::class.java).apply {
+                                        action = "STOP"
+                                    }
+                                    startService(serviceIntent)
                                 }
                             )
                             1 -> SplitSettingsScreen(
