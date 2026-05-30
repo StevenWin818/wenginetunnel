@@ -5,11 +5,11 @@ plugins {
 }
 
 android {
-    namespace = "io.github.stevenwin818.webvpn2ssl"
+    namespace = "io.github.stevenwin818.wenginetunnel"
     compileSdk = 34
 
     defaultConfig {
-        applicationId = "io.github.stevenwin818.webvpn2ssl"
+        applicationId = "io.github.stevenwin818.wenginetunnel"
         minSdk = 31
         targetSdk = 34
         versionCode = 1

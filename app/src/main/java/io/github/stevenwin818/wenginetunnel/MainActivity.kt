@@ -1,4 +1,4 @@
-package io.github.stevenwin818.webvpn2ssl
+package io.github.stevenwin818.wenginetunnel
 
 import android.content.Intent
 import android.net.VpnService
@@ -60,7 +60,7 @@ import androidx.compose.ui.platform.LocalAutofill
 import androidx.compose.ui.platform.LocalAutofillTree
 
 @Composable
-fun Webvpn2sslTheme(content: @Composable () -> Unit) {
+fun WrdPassTheme(content: @Composable () -> Unit) {
     val colorScheme = lightColorScheme(
         primary = MaterialTheme.colorScheme.primary,
         secondary = MaterialTheme.colorScheme.secondary,
@@ -82,7 +82,7 @@ class MainActivity : ComponentActivity() {
         loginManager = LoginManager(securityManager)
 
         setContent {
-            Webvpn2sslTheme {
+            WrdPassTheme {
                 var currentTab by remember { mutableIntStateOf(0) }
                 var config by remember { mutableStateOf(securityManager.getConfig()) }
                 var showMfaDialog by remember { mutableStateOf(false) }
@@ -205,7 +205,7 @@ fun LoginScreen(config: ProxyConfig, initialUser: String, initialPass: String, o
     val autofillTree = LocalAutofillTree.current
 
     Column(modifier = Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.Center) {
-        Text("WebVPN2SSL", style = MaterialTheme.typography.headlineLarge)
+        Text("WRD-Pass", style = MaterialTheme.typography.headlineLarge)
         Spacer(modifier = Modifier.height(24.dp))
         
         TextField(

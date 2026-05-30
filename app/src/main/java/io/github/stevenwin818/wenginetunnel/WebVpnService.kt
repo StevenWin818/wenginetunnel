@@ -1,4 +1,4 @@
-package io.github.stevenwin818.webvpn2ssl
+package io.github.stevenwin818.wenginetunnel
 
 import android.content.Intent
 import android.net.VpnService
@@ -60,7 +60,7 @@ class WebVpnService : VpnService() {
         // 3. 配置 VPN 隧道
         try {
             val builder = Builder()
-                .setSession("WebVPN2SSL")
+                .setSession("WRD-Pass")
                 .setMtu(1500)
                 .addAddress("172.19.0.1", 24)
                 .addDnsServer("8.8.8.8")

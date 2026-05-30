@@ -22,6 +22,6 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "webvpn2ssl"
+rootProject.name = "wenginetunnel"
 include(":app")
  

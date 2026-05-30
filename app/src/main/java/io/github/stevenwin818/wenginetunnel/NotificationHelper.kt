@@ -1,4 +1,4 @@
-package io.github.stevenwin818.webvpn2ssl
+package io.github.stevenwin818.wenginetunnel
 
 import android.app.Notification
 import android.app.NotificationChannel
@@ -33,7 +33,7 @@ class NotificationHelper(private val context: Context) {
 
     fun createNotification(status: String): Notification {
         return NotificationCompat.Builder(context, CHANNEL_ID)
-            .setContentTitle("WebVPN2SSL")
+            .setContentTitle("WRD-Pass")
             .setContentText(status)
             .setSmallIcon(android.R.drawable.ic_dialog_info)
             .setOngoing(true)

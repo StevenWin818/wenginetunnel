@@ -17,7 +17,7 @@
         android:allowBackup="true"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
-        android:theme="@style/Theme.Webvpn2ssl">
+        android:theme="@style/Theme.WrdPass">
 
         <activity
             android:name=".MainActivity"
