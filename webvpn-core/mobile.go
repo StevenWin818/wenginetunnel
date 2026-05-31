@@ -188,6 +188,25 @@ func handleConnectTunnel(w http.ResponseWriter, r *http.Request) {
 	defer clientConn.Close()
 
 	netloc := r.URL.Host
+	host, _, err := net.SplitHostPort(netloc)
+	if err != nil {
+		host = netloc
+	}
+
+	// 核心拦截：如果目标域名是 WebVPN 或者是 CAS 认证中心，我们主动拒绝建立 HTTPS 隧道！
+	// 这样可以强制现代浏览器（Chrome/Edge/Firefox）的 HTTPS 升级特性失败，从而自动回退到纯 HTTP 代理流中
+	stateMu.RLock()
+	base := webvpnBase
+	stateMu.RUnlock()
+	baseParsed, _ := url.Parse(base)
+
+	if (baseParsed != nil && host == baseParsed.Hostname()) || host == "cas.guet.edu.cn" {
+		fmt.Printf("[CONNECT Hijack] 拒绝建立指向 %s 的 HTTPS 隧道，以强制浏览器回退至 HTTP\n", host)
+		bufrw.WriteString("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
+		bufrw.Flush()
+		return
+	}
+
 	if !strings.Contains(netloc, ":") {
 		netloc = netloc + ":80" // 默认端口，不过 CONNECT 绝大多数都是 :443
 	}
@@ -362,7 +381,7 @@ func processForward(w http.ResponseWriter, r *http.Request) {
 					v = fmt.Sprintf("http://%s%s", baseParsed.Hostname(), v)
 				} else if strings.HasPrefix(v, "https://") {
 					// 降级所有的 HTTPS 绝对重定向为 HTTP，强制手机浏览器留在纯 HTTP 代理闭环中
-					v = strings.Replace(v, "https://", "http://", 1)
+					v = strings.ReplaceAll(v, "https://", "http://")
 				}
 				w.Header().Add(k, v)
 			}
