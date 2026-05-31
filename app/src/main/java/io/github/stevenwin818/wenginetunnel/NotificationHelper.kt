@@ -31,12 +31,18 @@ class NotificationHelper(private val context: Context) {
         }
     }
 
-    fun createNotification(status: String): Notification {
-        return NotificationCompat.Builder(context, CHANNEL_ID)
+    fun createNotification(status: String, stopPendingIntent: android.app.PendingIntent? = null): Notification {
+        val builder = NotificationCompat.Builder(context, CHANNEL_ID)
             .setContentTitle("WRD-Pass")
             .setContentText(status)
             .setSmallIcon(android.R.drawable.ic_dialog_info)
             .setOngoing(true)
-            .build()
+            .setOnlyAlertOnce(true)
+
+        if (stopPendingIntent != null) {
+            builder.addAction(android.R.drawable.ic_menu_close_clear_cancel, "断开连接", stopPendingIntent)
+        }
+
+        return builder.build()
     }
 }

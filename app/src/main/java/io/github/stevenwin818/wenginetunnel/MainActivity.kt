@@ -5,6 +5,7 @@ import android.net.VpnService
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.compose.setContent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -76,14 +77,28 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalAutofill
 import androidx.compose.ui.platform.LocalAutofillTree
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.material.icons.filled.ArrowBack
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.dynamicDarkColorScheme
+import androidx.compose.material3.dynamicLightColorScheme
 
 @Composable
-fun WrdPassTheme(content: @Composable () -> Unit) {
-    val colorScheme = lightColorScheme(
-        primary = MaterialTheme.colorScheme.primary,
-        secondary = MaterialTheme.colorScheme.secondary,
-        tertiary = MaterialTheme.colorScheme.tertiary
-    )
+fun WrdPassTheme(
+    darkTheme: Boolean = isSystemInDarkTheme(),
+    content: @Composable () -> Unit
+) {
+    val context = LocalContext.current
+    val colorScheme = if (darkTheme) {
+        dynamicDarkColorScheme(context)
+    } else {
+        dynamicLightColorScheme(context)
+    }
+
     MaterialTheme(
         colorScheme = colorScheme,
         content = content
@@ -95,6 +110,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var loginManager: LoginManager
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         securityManager = SecurityManager(this)
         loginManager = LoginManager(securityManager)
@@ -222,6 +238,8 @@ fun LoginScreen(config: ProxyConfig, initialUser: String, initialPass: String, o
     val autofillTree = LocalAutofillTree.current
 
     val vpnState by VpnStateManager.vpnState.collectAsState()
+    val connectionMsg by VpnStateManager.connectionMsg.collectAsState()
+    val traffic by VpnStateManager.trafficStats.collectAsState()
 
     Column(modifier = Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.Center) {
         Text("WRD-Pass", style = MaterialTheme.typography.headlineLarge)
@@ -230,12 +248,21 @@ fun LoginScreen(config: ProxyConfig, initialUser: String, initialPass: String, o
         Text(
             text = when (vpnState) {
                 VpnStateManager.VpnState.DISCONNECTED -> "当前状态：未连接"
-                VpnStateManager.VpnState.CONNECTING -> "当前状态：连接中..."
+                VpnStateManager.VpnState.CONNECTING -> "当前状态：${connectionMsg.ifEmpty { "连接中..." }}"
                 VpnStateManager.VpnState.CONNECTED -> "当前状态：已连接 🟢"
             },
             color = if (vpnState == VpnStateManager.VpnState.CONNECTED) Color(0xFF4CAF50) else Color.Gray,
             style = MaterialTheme.typography.bodyMedium
         )
+
+        if (vpnState == VpnStateManager.VpnState.CONNECTED) {
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = "↑ ${formatBytes(traffic.txSpeed)}/s   ↓ ${formatBytes(traffic.rxSpeed)}/s",
+                style = MaterialTheme.typography.bodySmall,
+                color = Color.Gray
+            )
+        }
 
         Spacer(modifier = Modifier.height(16.dp))
         
@@ -323,9 +350,10 @@ fun LoginScreen(config: ProxyConfig, initialUser: String, initialPass: String, o
 fun DrawableIcon(drawable: android.graphics.drawable.Drawable, modifier: Modifier = Modifier) {
     AndroidView(
         factory = { context ->
-            ImageView(context).apply {
-                setImageDrawable(drawable)
-            }
+            ImageView(context)
+        },
+        update = { imageView ->
+            imageView.setImageDrawable(drawable)
         },
         modifier = modifier
     )
@@ -336,7 +364,7 @@ fun SplitSettingsScreen(config: ProxyConfig, onConfigChange: (ProxyConfig) -> Un
     val context = LocalContext.current
     var appList by remember { mutableStateOf<List<AppInfo>>(emptyList()) }
     var isLoading by remember { mutableStateOf(false) }
-    var searchQuery by remember { mutableStateOf("") }
+    var showAppList by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         isLoading = true
@@ -346,119 +374,187 @@ fun SplitSettingsScreen(config: ProxyConfig, onConfigChange: (ProxyConfig) -> Un
         isLoading = false
     }
 
-    Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
-        Text("分流配置", style = MaterialTheme.typography.titleLarge)
-        Spacer(modifier = Modifier.height(16.dp))
-        
-        Text("代理模式", style = MaterialTheme.typography.titleMedium)
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            RadioButton(selected = config.proxyMode == ProxyMode.ALL, onClick = { onConfigChange(config.copy(proxyMode = ProxyMode.ALL)) })
-            Text("全局")
-            Spacer(modifier = Modifier.width(8.dp))
-            RadioButton(selected = config.proxyMode == ProxyMode.BY_APP, onClick = { onConfigChange(config.copy(proxyMode = ProxyMode.BY_APP)) })
-            Text("分应用")
-            Spacer(modifier = Modifier.width(8.dp))
-            RadioButton(selected = config.proxyMode == ProxyMode.BY_IP, onClick = { onConfigChange(config.copy(proxyMode = ProxyMode.BY_IP)) })
-            Text("按IP段")
-        }
-
-        Spacer(modifier = Modifier.height(16.dp))
-
-        when (config.proxyMode) {
-            ProxyMode.ALL -> {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = "全局代理模式下，系统所有应用程序的流量都将被代理（通过系统 HTTP 代理）。",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = Color.Gray,
-                        modifier = Modifier.padding(16.dp)
-                    )
-                }
+    if (showAppList && config.proxyMode == ProxyMode.BY_APP) {
+        AppSelectionScreen(
+            appList = appList,
+            allowedApps = config.allowedApps,
+            onUpdateAllowedApps = { newList -> onConfigChange(config.copy(allowedApps = newList)) },
+            onBack = { showAppList = false }
+        )
+    } else {
+        Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
+            Text("分流配置", style = MaterialTheme.typography.titleLarge)
+            Spacer(modifier = Modifier.height(16.dp))
+            
+            Text("代理模式", style = MaterialTheme.typography.titleMedium)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                RadioButton(selected = config.proxyMode == ProxyMode.ALL, onClick = { onConfigChange(config.copy(proxyMode = ProxyMode.ALL)) })
+                Text("全局")
+                Spacer(modifier = Modifier.width(8.dp))
+                RadioButton(selected = config.proxyMode == ProxyMode.BY_APP, onClick = { onConfigChange(config.copy(proxyMode = ProxyMode.BY_APP)) })
+                Text("分应用")
+                Spacer(modifier = Modifier.width(8.dp))
+                RadioButton(selected = config.proxyMode == ProxyMode.BY_IP, onClick = { onConfigChange(config.copy(proxyMode = ProxyMode.BY_IP)) })
+                Text("按IP段")
             }
-            ProxyMode.BY_APP -> {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("请勾选需要代理的应用程序：", style = MaterialTheme.typography.titleMedium)
-                    Spacer(modifier = Modifier.height(8.dp))
-                    
-                    // Search Bar
-                    TextField(
-                        value = searchQuery,
-                        onValueChange = { searchQuery = it },
-                        label = { Text("搜索应用或包名") },
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Spacer(modifier = Modifier.height(8.dp))
 
-                    if (isLoading) {
-                        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Spacer(modifier = Modifier.height(16.dp))
+
+            when (config.proxyMode) {
+                ProxyMode.ALL -> {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "全局代理模式下，系统所有应用程序的流量都将被代理（通过系统 HTTP 代理）。",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = Color.Gray,
+                            modifier = Modifier.padding(16.dp)
+                        )
+                    }
+                }
+                ProxyMode.BY_APP -> {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center
+                    ) {
+                        if (isLoading) {
                             CircularProgressIndicator()
-                        }
-                    } else {
-                        val filteredApps = remember(appList, searchQuery) {
-                            appList.filter {
-                                it.name.contains(searchQuery, ignoreCase = true) ||
-                                it.packageName.contains(searchQuery, ignoreCase = true)
-                            }
-                        }
-
-                        LazyColumn(modifier = Modifier.fillMaxSize()) {
-                            items(filteredApps) { app ->
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable {
-                                            val newList = if (config.allowedApps.contains(app.packageName)) {
-                                                config.allowedApps - app.packageName
-                                            } else {
-                                                config.allowedApps + app.packageName
-                                            }
-                                            onConfigChange(config.copy(allowedApps = newList))
-                                        }
-                                        .padding(vertical = 8.dp, horizontal = 4.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    DrawableIcon(
-                                        drawable = app.icon,
-                                        modifier = Modifier.size(40.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(12.dp))
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(text = app.name, style = MaterialTheme.typography.bodyLarge)
-                                        Text(text = app.packageName, style = MaterialTheme.typography.bodySmall, color = Color.Gray)
-                                    }
-                                    Checkbox(
-                                        checked = config.allowedApps.contains(app.packageName),
-                                        onCheckedChange = { checked ->
-                                            val newList = if (checked) {
-                                                config.allowedApps + app.packageName
-                                            } else {
-                                                config.allowedApps - app.packageName
-                                            }
-                                            onConfigChange(config.copy(allowedApps = newList))
-                                        }
-                                    )
-                                }
+                        } else {
+                            Button(onClick = { showAppList = true }) {
+                                Text("选择代理应用 (${config.allowedApps.size} 个已选)")
                             }
                         }
                     }
                 }
+                ProxyMode.BY_IP -> {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("名单 (CIDR IP段，每行一个)：", style = MaterialTheme.typography.titleMedium)
+                        Spacer(modifier = Modifier.height(8.dp))
+                        TextField(
+                            value = config.allowedIps.joinToString("\n"),
+                            onValueChange = { 
+                                val list = it.split("\n").filter { s -> s.isNotBlank() }
+                                onConfigChange(config.copy(allowedIps = list))
+                            },
+                            modifier = Modifier.fillMaxWidth().weight(1f)
+                        )
+                    }
+                }
             }
-            ProxyMode.BY_IP -> {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("名单 (CIDR IP段，每行一个)：", style = MaterialTheme.typography.titleMedium)
-                    Spacer(modifier = Modifier.height(8.dp))
-                    TextField(
-                        value = config.allowedIps.joinToString("\n"),
-                        onValueChange = { 
-                            val list = it.split("\n").filter { s -> s.isNotBlank() }
-                            onConfigChange(config.copy(allowedIps = list))
-                        },
-                        modifier = Modifier.fillMaxWidth().weight(1f)
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
+@Composable
+fun AppSelectionScreen(
+    appList: List<AppInfo>,
+    allowedApps: List<String>,
+    onUpdateAllowedApps: (List<String>) -> Unit,
+    onBack: () -> Unit
+) {
+    // 拦截物理返回键
+    BackHandler(onBack = onBack)
+
+    var searchQuery by remember { mutableStateOf("") }
+    var showSelectedOnly by remember { mutableStateOf(false) } // 仅看已选
+
+    // 过滤逻辑
+    val displayApps = remember(appList, searchQuery, showSelectedOnly, allowedApps) {
+        appList.filter { app ->
+            val matchSearch = app.name.contains(searchQuery, ignoreCase = true) ||
+                              app.packageName.contains(searchQuery, ignoreCase = true)
+            val matchSelected = if (showSelectedOnly) allowedApps.contains(app.packageName) else true
+            matchSearch && matchSelected
+        }
+    }
+
+    Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
+        // 顶栏和返回按钮
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = onBack) {
+                Icon(Icons.Default.ArrowBack, contentDescription = "返回")
+            }
+            Text("选择代理应用", style = MaterialTheme.typography.titleLarge)
+        }
+        
+        Spacer(modifier = Modifier.height(8.dp))
+        
+        TextField(
+            value = searchQuery,
+            onValueChange = { searchQuery = it },
+            label = { Text("搜索应用或包名") },
+            modifier = Modifier.fillMaxWidth()
+        )
+        
+        // 操作栏：全选、全不选、反选、仅看已选
+        FlowRow(
+            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            TextButton(onClick = { onUpdateAllowedApps(appList.map { it.packageName }) }) {
+                Text("全选")
+            }
+            TextButton(onClick = { onUpdateAllowedApps(emptyList()) }) {
+                Text("全不选")
+            }
+            TextButton(onClick = {
+                val currentSet = allowedApps.toSet()
+                val inverted = appList.map { it.packageName }.filter { it !in currentSet }
+                onUpdateAllowedApps(inverted)
+            }) {
+                Text("反选")
+            }
+            FilterChip(
+                selected = showSelectedOnly,
+                onClick = { showSelectedOnly = !showSelectedOnly },
+                label = { Text("仅看已选") }
+            )
+        }
+
+        // 下方原有的 LazyColumn 渲染 displayApps...
+        LazyColumn(modifier = Modifier.fillMaxSize()) {
+            items(displayApps, key = { it.packageName }) { app -> 
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable {
+                            val newList = if (allowedApps.contains(app.packageName)) {
+                                allowedApps - app.packageName
+                            } else {
+                                allowedApps + app.packageName
+                            }
+                            onUpdateAllowedApps(newList)
+                        }
+                        .padding(vertical = 8.dp, horizontal = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    DrawableIcon(
+                        drawable = app.icon,
+                        modifier = Modifier.size(40.dp)
+                    )
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(text = app.name, style = MaterialTheme.typography.bodyLarge)
+                        Text(text = app.packageName, style = MaterialTheme.typography.bodySmall, color = Color.Gray)
+                    }
+                    Checkbox(
+                        checked = allowedApps.contains(app.packageName),
+                        onCheckedChange = { checked ->
+                            val newList = if (checked) {
+                                allowedApps + app.packageName
+                            } else {
+                                allowedApps - app.packageName
+                            }
+                            onUpdateAllowedApps(newList)
+                        }
                     )
                 }
             }

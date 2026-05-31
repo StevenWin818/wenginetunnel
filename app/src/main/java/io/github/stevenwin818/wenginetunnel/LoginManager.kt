@@ -16,6 +16,9 @@ class LoginManager(private val securityManager: SecurityManager) {
 
     suspend fun login(baseUrl: String, casUrl: String, user: String, pass: String): LoginResult = withContext(Dispatchers.IO) {
         try {
+            VpnStateManager.updateState(VpnStateManager.VpnState.CONNECTING)
+            VpnStateManager.connectionMsg.value = "正在进行 CAS 认证与指纹校验..."
+
             // 获取之前存储的 Cookie (用于设备信任/免密)
             val prevCookie = securityManager.getCookie() ?: ""
 
@@ -26,6 +29,8 @@ class LoginManager(private val securityManager: SecurityManager) {
                 prevCookie
             )
             
+            VpnStateManager.connectionMsg.value = "正在获取 WebVPN 隧道 Cookie..."
+
             // Go 侧返回的是 (status, exec, error)
             when (status.status) {
                 "SUCCESS" -> {
@@ -39,6 +44,7 @@ class LoginManager(private val securityManager: SecurityManager) {
             }
         } catch (e: Exception) {
             Log.e(TAG, "Login exception", e)
+            VpnStateManager.updateState(VpnStateManager.VpnState.DISCONNECTED)
             LoginResult.Error(e.message ?: "Unknown error")
         }
     }

@@ -1,14 +1,24 @@
 package io.github.stevenwin818.wenginetunnel
 
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.net.VpnService
+import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import webvpncore.Webvpncore
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.Job
 
 class WebVpnService : VpnService() {
     private var vpnInterface: ParcelFileDescriptor? = null
@@ -16,6 +26,9 @@ class WebVpnService : VpnService() {
     private lateinit var notificationHelper: NotificationHelper
     private var isRunning = false
     private val notificationManager by lazy { getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager }
+
+    private val serviceScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+    private var trafficJob: Job? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -31,8 +44,29 @@ class WebVpnService : VpnService() {
 
         val config = intent?.getParcelableExtra<ProxyConfig>("config") ?: ProxyConfig()
         val cookie = intent?.getStringExtra("cookie") ?: ""
+
+        val stopIntent = Intent(this, WebVpnService::class.java).apply {
+            setAction("STOP")
+        }
+        val stopPendingIntent = PendingIntent.getService(
+            this,
+            0,
+            stopIntent,
+            PendingIntent.FLAG_IMMUTABLE
+        )
         
-        startForeground(NotificationHelper.NOTIFICATION_ID, notificationHelper.createNotification("WebVPN 正在连接..."))
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(
+                NotificationHelper.NOTIFICATION_ID,
+                notificationHelper.createNotification("WebVPN 正在连接...", stopPendingIntent),
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            )
+        } else {
+            startForeground(
+                NotificationHelper.NOTIFICATION_ID,
+                notificationHelper.createNotification("WebVPN 正在连接...", stopPendingIntent)
+            )
+        }
 
         startVpn(config, cookie)
         return START_STICKY
@@ -42,6 +76,7 @@ class WebVpnService : VpnService() {
         if (isRunning) return
         isRunning = true
         VpnStateManager.updateState(VpnStateManager.VpnState.CONNECTING)
+        VpnStateManager.connectionMsg.value = "正在初始化 Go 代理底座..."
 
         // 1. 初始化 Go 核心
         try {
@@ -51,6 +86,7 @@ class WebVpnService : VpnService() {
         }
 
         // 2. 启动本地代理服务器 (127.0.0.1:9999)
+        VpnStateManager.connectionMsg.value = "正在启动代理通道..."
         executorService.submit {
             try {
                 Log.i("WebVpnService", "Starting Go Proxy Server...")
@@ -62,6 +98,7 @@ class WebVpnService : VpnService() {
         }
 
         // 3. 配置 VPN 隧道
+        VpnStateManager.connectionMsg.value = "正在配置系统 VPN 隧道..."
         try {
             val builder = Builder()
                 .setSession("WRD-Pass")
@@ -106,10 +143,9 @@ class WebVpnService : VpnService() {
             vpnInterface = builder.establish()
             Log.i("WebVpnService", "VPN Interface established with mode: ${config.proxyMode}")
 
-            // 关键：连接成功后更新状态，并刷新通知栏
+            // 关键：连接成功后更新状态，并启动流量监控
             VpnStateManager.updateState(VpnStateManager.VpnState.CONNECTED)
-            val connectedNotification = notificationHelper.createNotification("WebVPN 已连接运行中")
-            notificationManager.notify(NotificationHelper.NOTIFICATION_ID, connectedNotification)
+            startTrafficNotification()
 
         } catch (e: Exception) {
             Log.e("WebVpnService", "Establish TUN failed", e)
@@ -119,6 +155,8 @@ class WebVpnService : VpnService() {
 
     private fun stopVpn() {
         isRunning = false
+        trafficJob?.cancel()
+        trafficJob = null
         
         try {
             Webvpncore.stopProxy()
@@ -148,6 +186,7 @@ class WebVpnService : VpnService() {
 
     override fun onDestroy() {
         stopVpn() // 确保 Service 被系统杀死时也会断开
+        serviceScope.cancel()
         super.onDestroy()
         executorService.shutdownNow()
     }
@@ -155,5 +194,48 @@ class WebVpnService : VpnService() {
     override fun onRevoke() {
         stopVpn()
         super.onRevoke()
+    }
+
+    private fun startTrafficNotification() {
+        trafficJob?.cancel()
+        
+        val stopIntent = Intent(this, WebVpnService::class.java).apply {
+            action = "STOP"
+        }
+        val stopPendingIntent = PendingIntent.getService(
+            this,
+            0,
+            stopIntent,
+            PendingIntent.FLAG_IMMUTABLE
+        )
+
+        trafficJob = serviceScope.launch {
+            var lastTx = android.net.TrafficStats.getUidTxBytes(android.os.Process.myUid())
+            var lastRx = android.net.TrafficStats.getUidRxBytes(android.os.Process.myUid())
+            if (lastTx == android.net.TrafficStats.UNSUPPORTED.toLong()) lastTx = 0L
+            if (lastRx == android.net.TrafficStats.UNSUPPORTED.toLong()) lastRx = 0L
+
+            while (isRunning && VpnStateManager.isConnected()) {
+                delay(1000L)
+                var currentTx = android.net.TrafficStats.getUidTxBytes(android.os.Process.myUid())
+                var currentRx = android.net.TrafficStats.getUidRxBytes(android.os.Process.myUid())
+                if (currentTx == android.net.TrafficStats.UNSUPPORTED.toLong()) currentTx = 0L
+                if (currentRx == android.net.TrafficStats.UNSUPPORTED.toLong()) currentRx = 0L
+
+                val txSpeed = if (currentTx >= lastTx) currentTx - lastTx else 0L
+                val rxSpeed = if (currentRx >= lastRx) currentRx - lastRx else 0L
+
+                lastTx = currentTx
+                lastRx = currentRx
+
+                val stats = TrafficStats(txSpeed, rxSpeed)
+                VpnStateManager.trafficStats.value = stats
+
+                // 更新通知栏
+                val contentText = "↑ ${formatBytes(stats.txSpeed)}/s   ↓ ${formatBytes(stats.rxSpeed)}/s"
+                val updatedNotification = notificationHelper.createNotification(contentText, stopPendingIntent)
+                notificationManager.notify(NotificationHelper.NOTIFICATION_ID, updatedNotification)
+            }
+        }
     }
 }
