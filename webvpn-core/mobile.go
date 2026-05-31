@@ -37,7 +37,11 @@ func InitProxy(base, cookie, ua string) {
 	defer stateMu.Unlock()
 	webvpnBase = strings.TrimSuffix(base, "/")
 	webvpnCookie = cookie
-	userAgent = ua
+	if ua != "" {
+		userAgent = ua
+	} else if userAgent == "" {
+		userAgent = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Mobile Safari/537.36 EdgA/148.0.0.0"
+	}
 
 	// 创建带有自定义传输配置的优化版 HTTP 客户端
 	httpClient = &http.Client{
@@ -281,7 +285,8 @@ func processForward(w http.ResponseWriter, r *http.Request) {
 		lowerK := strings.ToLower(k)
 		// 剔除可能导致 POST 异常或冲突的 hop-by-hop 和特殊请求头
 		// 强制剔除 accept-encoding，防止后端返回 gzip/br 压缩数据导致我们在替换字符串时破坏二进制数据（从而出现乱码）
-		if lowerK != "content-length" && lowerK != "host" && lowerK != "connection" && lowerK != "proxy-connection" && lowerK != "accept-encoding" {
+		// 强制剔除 upgrade-insecure-requests，防止服务器识别到并强推 HTTPS 重定向
+		if lowerK != "content-length" && lowerK != "host" && lowerK != "connection" && lowerK != "proxy-connection" && lowerK != "accept-encoding" && lowerK != "upgrade-insecure-requests" {
 			req.Header[k] = vv
 		}
 	}
@@ -364,7 +369,9 @@ func processForward(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
-		if lowerK != "content-length" && lowerK != "transfer-encoding" && lowerK != "content-encoding" && lowerK != "set-cookie" {
+		// 强行阻断 HSTS 以及 CSP 响应头，阻止现代浏览器缓存并自动升级至 HTTPS 协议
+		if lowerK != "content-length" && lowerK != "transfer-encoding" && lowerK != "content-encoding" && lowerK != "set-cookie" &&
+			lowerK != "strict-transport-security" && lowerK != "content-security-policy" && lowerK != "x-webkit-csp" {
 			for _, v := range vv {
 				w.Header().Add(k, v)
 			}
