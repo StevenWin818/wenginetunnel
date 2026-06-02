@@ -286,6 +286,10 @@ func PerformCasLogin(loginURL string, username string, password string) (*CasLog
 // 双因子 CAS 认证第一阶段：密码认证与短信码触发
 // 维持设备信任状态
 func performCasLoginStart(loginURL string, username string, password string, webvpnBaseURL string, previousCookieStr string) (status string, executionToken string, err error) {
+	stateMu.Lock()
+	mfaPassword = password
+	stateMu.Unlock()
+
 	// 补全 sduuid (WebVPN/WAF 设备指纹 Cookie) 以防被 CAS 认为是新设备或爬虫
 	if !strings.Contains(previousCookieStr, "sduuid=") {
 		sduuid := generateSDUUID()

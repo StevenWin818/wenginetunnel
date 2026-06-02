@@ -27,3 +27,4 @@ webvpn-core/cmd/webvpn-core.exe
 
 # Release Artifacts
 app/release/
+webvpn-core.code-workspace

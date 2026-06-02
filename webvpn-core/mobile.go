@@ -1,15 +1,18 @@
 package webvpncore
 
 import (
+	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"encoding/hex"
 	"fmt"
 	"io"
+	"math/rand"
 	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
+	"os"
 	"regexp"
 	"strings"
 	"sync"
@@ -29,6 +32,12 @@ var (
 	aesKeyBytes = []byte("wrdvpnisthebest!")
 	aesIVBytes  = []byte("wrdvpnisthebest!")
 	aesPrefix   = "77726476706e69737468656265737421"
+
+	// 新增：用于会话保活与自愈重连的全局变量
+	mfaPassword    string        // 密码凭证（用于会话失效后静默重连的密码登录 fallback）
+	cookieFilePath string        // 持久化保存最新 webvpnCookie 的物理文件路径
+	heartbeatStop  chan struct{} // 用于停止后台心跳协程的信号通道
+	heartbeatOnce  sync.Once     // 确保保活心跳协程在整个生命周期中仅被启动一次
 )
 
 // InitProxy 初始化全局代理配置。可由 Kotlin 侧调用。
@@ -67,8 +76,35 @@ func GetCookie() string {
 // UpdateCookie 动态更新当前的有效 Cookie。
 func UpdateCookie(newCookie string) {
 	stateMu.Lock()
-	defer stateMu.Unlock()
 	webvpnCookie = newCookie
+	stateMu.Unlock()
+	saveCookieToFile()
+}
+
+// SetCookieFilePath 设置用于持久化保存 Cookie 的物理文件路径。可由 Kotlin 侧或 PC 调试时调用。
+func SetCookieFilePath(path string) {
+	stateMu.Lock()
+	cookieFilePath = path
+	cookie := webvpnCookie
+	stateMu.Unlock()
+	if cookie != "" && path != "" {
+		_ = os.WriteFile(path, []byte(cookie), 0644)
+	}
+}
+
+// saveCookieToFile 内部辅助函数：将内存中最新的 webvpnCookie 写入持久化文件。
+func saveCookieToFile() {
+	stateMu.RLock()
+	cookie := webvpnCookie
+	path := cookieFilePath
+	stateMu.RUnlock()
+
+	if path != "" {
+		_ = os.WriteFile(path, []byte(cookie), 0644)
+	}
+	if _, err := os.Stat("webvpn_cookie.txt"); err == nil {
+		_ = os.WriteFile("webvpn_cookie.txt", []byte(cookie), 0644)
+	}
 }
 
 // SetAesKey 动态更新 WEngine URL 加密秘钥，并同步重构 IV 与十六进制前缀
@@ -147,11 +183,17 @@ func StartProxy(listenAddr string) error {
 	}
 	stateMu.Unlock()
 
+	// 启动后台随机 5-8 分钟心跳保活协程
+	startHeartbeat()
+
 	return serverInstance.ListenAndServe()
 }
 
 // StopProxy 优雅地关闭正在运行的代理服务器
 func StopProxy() error {
+	// 停止并销毁后台心跳协程
+	stopHeartbeat()
+
 	stateMu.Lock()
 	defer stateMu.Unlock()
 	if serverInstance == nil {
@@ -160,6 +202,96 @@ func StopProxy() error {
 	err := serverInstance.Close()
 	serverInstance = nil
 	return err
+}
+
+// startHeartbeat 启动后台保活心跳协程
+func startHeartbeat() {
+	heartbeatOnce.Do(func() {
+		stateMu.Lock()
+		heartbeatStop = make(chan struct{})
+		stopChan := heartbeatStop
+		stateMu.Unlock()
+
+		go func(stop chan struct{}) {
+			r := rand.New(rand.NewSource(time.Now().UnixNano()))
+			fmt.Println("[Heartbeat] 💓 后台会话保活协程启动成功！")
+			for {
+				// 随机休眠 5 至 8 分钟 (300 至 480 秒)
+				seconds := 300 + r.Intn(180)
+				fmt.Printf("[Heartbeat] 💤 随机保活睡眠时长: %d 秒\n", seconds)
+				
+				select {
+				case <-time.After(time.Duration(seconds) * time.Second):
+					checkAndMaintainSession()
+				case <-stop:
+					fmt.Println("[Heartbeat] 🛑 后台保活心跳协程已优雅停止。")
+					return
+				}
+			}
+		}(stopChan)
+	})
+}
+
+// stopHeartbeat 停止后台保活心跳协程
+func stopHeartbeat() {
+	stateMu.Lock()
+	defer stateMu.Unlock()
+	if heartbeatStop != nil {
+		close(heartbeatStop)
+		heartbeatStop = nil
+		// 允许在下一次连接重新生成
+		heartbeatOnce = sync.Once{}
+	}
+}
+
+// checkAndMaintainSession 由心跳机制调用，主动探测 WebVPN 的 Session 有效性并自愈
+func checkAndMaintainSession() {
+	stateMu.RLock()
+	base := webvpnBase
+	cookie := webvpnCookie
+	ua := userAgent
+	client := httpClient
+	stateMu.RUnlock()
+
+	if base == "" {
+		return
+	}
+
+	// 主动探测目标 URL 直接指向网关根地址，相当于触发全站刷新
+	checkURL := base + "/"
+	req, err := http.NewRequest("GET", checkURL, nil)
+	if err != nil {
+		return
+	}
+
+	req.Header.Set("Cookie", cookie)
+	req.Header.Set("User-Agent", ua)
+	req.Header.Set("Referer", base+"/")
+	req.Header.Set("Upgrade-Insecure-Requests", "0")
+
+	fmt.Printf("[Heartbeat] 💓 正在向网关 %s 发起定时保活探测...\n", checkURL)
+	resp, err := client.Do(req)
+	if err != nil {
+		fmt.Printf("[Heartbeat] ❌ 保活请求探测异常: %v\n", err)
+		return
+	}
+	defer resp.Body.Close()
+
+	// 自动轮转最新的 Cookie Ticket
+	rotateCookies(resp.Cookies())
+
+	// 如果返回 302 重定向到登录页，说明 Session 已过期，触发自动重连自愈
+	if resp.StatusCode == http.StatusFound || resp.StatusCode == http.StatusTemporaryRedirect {
+		location := resp.Header.Get("Location")
+		if strings.Contains(location, "/login") || strings.Contains(location, "/users/sign_in") || strings.Contains(location, "reAuthLoginView.do") {
+			if !strings.Contains(location, "/http") && !strings.Contains(location, "/wengine-vpn") {
+				fmt.Println("[Heartbeat] ⚠️ 检测到会话超时失效，正在发起静默自动重连自愈...")
+				reconnectSession()
+			}
+		}
+	} else {
+		fmt.Printf("[Heartbeat] 🟢 会话状态健康，网关返回状态码: %d\n", resp.StatusCode)
+	}
 }
 
 // handleProxyRequest 路由普通的 HTTP 代理请求 and CONNECT 隧道
@@ -197,10 +329,24 @@ func handleConnectTunnel(w http.ResponseWriter, r *http.Request) {
 	// 这样可以强制现代浏览器（Chrome/Edge/Firefox）的 HTTPS 升级特性失败，从而自动回退到纯 HTTP 代理流中
 	stateMu.RLock()
 	base := webvpnBase
+	casURL := mfaCasLoginURL
 	stateMu.RUnlock()
+	
 	baseParsed, _ := url.Parse(base)
+	casParsed, _ := url.Parse(casURL)
 
-	if (baseParsed != nil && host == baseParsed.Hostname()) || host == "cas.guet.edu.cn" {
+	isGatewayOrCas := false
+	if baseParsed != nil && host == baseParsed.Hostname() {
+		isGatewayOrCas = true
+	}
+	if casParsed != nil && host == casParsed.Hostname() {
+		isGatewayOrCas = true
+	}
+	if host == "cas.guet.edu.cn" {
+		isGatewayOrCas = true
+	}
+
+	if isGatewayOrCas {
 		fmt.Printf("[CONNECT Hijack] 拒绝建立指向 %s 的 HTTPS 隧道，以强制浏览器回退至 HTTP\n", host)
 		bufrw.WriteString("HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
 		bufrw.Flush()
@@ -240,6 +386,42 @@ func handleConnectTunnel(w http.ResponseWriter, r *http.Request) {
 
 	// 等待任意一端完成/出错
 	<-errChan
+}
+
+// reconnectSession 执行静默后台会话重连自愈。
+// 返回重连是否成功。
+func reconnectSession() bool {
+	stateMu.RLock()
+	base := webvpnBase
+	cookie := webvpnCookie
+	pass := mfaPassword
+	stateMu.RUnlock()
+
+	if mfaCasLoginURL == "" || mfaUsername == "" {
+		fmt.Println("[Silent Reconnect] ❌ MFA 登录会话参数未初始化，无法自动重连")
+		return false
+	}
+
+	fmt.Printf("[Silent Reconnect] 🔄 检测到会话失效，正在尝试静默重新认证 (用户名: %s)...\n", mfaUsername)
+
+	// 使用 performCasLoginStart 发起静默认证 (注入当前的 cookie 以实现快速免密直达)
+	status, exec, err := performCasLoginStart(mfaCasLoginURL, mfaUsername, pass, base, cookie)
+	if err != nil {
+		fmt.Printf("[Silent Reconnect] ❌ 静默重连失败: %v\n", err)
+		return false
+	}
+
+	if status == "SUCCESS" {
+		stateMu.Lock()
+		webvpnCookie = exec
+		stateMu.Unlock()
+		saveCookieToFile()
+		fmt.Println("[Silent Reconnect] 🟢 静默重连成功！会话已完全恢复。")
+		return true
+	}
+
+	fmt.Printf("[Silent Reconnect] ❌ 静默重连未成功，状态为: %s (可能需要新验证码或授信已过期)\n", status)
+	return false
 }
 
 // processForward 处理标准的 HTTP 代理转发
@@ -292,8 +474,32 @@ func processForward(w http.ResponseWriter, r *http.Request) {
 
 	fmt.Printf("[Forward] %s:%s%s -> %s\n", internalIP, internalPort, actualPath, targetURL)
 
+	// 缓存请求 Body 以便在失效重试时可以重复读取（最大限制 200MB 防止 OOM）
+	var reqBodyBytes []byte
+	var bodyReader io.Reader = r.Body
+	if r.Body != nil {
+		contentLength := r.ContentLength
+		maxCacheSize := int64(200 * 1024 * 1024) // 200MB
+		if contentLength >= 0 && contentLength <= maxCacheSize {
+			reqBodyBytes, _ = io.ReadAll(r.Body)
+			bodyReader = bytes.NewReader(reqBodyBytes)
+		} else if contentLength > maxCacheSize {
+			bodyReader = r.Body
+		} else {
+			// Chunked 编码或未知长度，最多读取 200MB + 1 字节以探测大小
+			limitReader := io.LimitReader(r.Body, maxCacheSize+1)
+			tempBytes, _ := io.ReadAll(limitReader)
+			if int64(len(tempBytes)) <= maxCacheSize {
+				reqBodyBytes = tempBytes
+				bodyReader = bytes.NewReader(reqBodyBytes)
+			} else {
+				bodyReader = io.MultiReader(bytes.NewReader(tempBytes), r.Body)
+			}
+		}
+	}
+
 	// 创建新的请求以发送至 WebVPN
-	req, err := http.NewRequest(r.Method, targetURL, r.Body)
+	req, err := http.NewRequest(r.Method, targetURL, bodyReader)
 	if err != nil {
 		w.WriteHeader(http.StatusBadGateway)
 		return
@@ -361,6 +567,79 @@ func processForward(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer resp.Body.Close()
+
+	// 核心拦截：检测当前会话是否在运行时失效，并在后台触发静默自愈重连
+	if resp.StatusCode == http.StatusFound || resp.StatusCode == http.StatusTemporaryRedirect {
+		location := resp.Header.Get("Location")
+		if strings.Contains(location, "/login") || strings.Contains(location, "/users/sign_in") || strings.Contains(location, "reAuthLoginView.do") {
+			if !strings.Contains(location, "/http") && !strings.Contains(location, "/wengine-vpn") {
+				// 仅在无 Body 或 Body 成功缓存在内存中时进行自愈重试，防止破坏大文件流式上传
+				if r.Body == nil || len(reqBodyBytes) > 0 {
+					fmt.Println("[processForward] ⚠️ 检测到运行时会话失效，启动后台自愈重连...")
+					if reconnectSession() {
+						stateMu.RLock()
+						newCookie := webvpnCookie
+						stateMu.RUnlock()
+
+						// 创建重试请求
+						retryReq, err := http.NewRequest(r.Method, targetURL, bytes.NewReader(reqBodyBytes))
+						if err == nil {
+							for k, vv := range r.Header {
+								lowerK := strings.ToLower(k)
+								if lowerK != "content-length" && lowerK != "host" && lowerK != "connection" && lowerK != "proxy-connection" && lowerK != "accept-encoding" && lowerK != "upgrade-insecure-requests" {
+									retryReq.Header[k] = vv
+								}
+							}
+
+							browserCookie := r.Header.Get("Cookie")
+							if browserCookie != "" {
+								proxyKeys := make(map[string]bool)
+								for _, part := range strings.Split(newCookie, ";") {
+									part = strings.TrimSpace(part)
+									if part != "" {
+										kv := strings.SplitN(part, "=", 2)
+										if len(kv) > 0 {
+											proxyKeys[kv[0]] = true
+										}
+									}
+								}
+								var finalCookies []string
+								for _, part := range strings.Split(browserCookie, ";") {
+									part = strings.TrimSpace(part)
+									if part != "" {
+										kv := strings.SplitN(part, "=", 2)
+										if len(kv) > 0 && !proxyKeys[kv[0]] {
+											finalCookies = append(finalCookies, part)
+										}
+									}
+								}
+								finalCookies = append(finalCookies, newCookie)
+								retryReq.Header.Set("Cookie", strings.Join(finalCookies, "; "))
+							} else {
+								retryReq.Header.Set("Cookie", newCookie)
+							}
+
+							retryReq.Header.Set("User-Agent", ua)
+							retryReq.Header.Set("Referer", base+"/")
+
+							fmt.Println("[processForward] 🔄 重新投递自愈重试请求...")
+							retryResp, err := client.Do(retryReq)
+							if err == nil {
+								// 核心：在覆写前，必须关闭原始已弃用的旧响应 Body，防止连接泄露！
+								resp.Body.Close()
+								
+								resp = retryResp
+								// 再次自动轮转最新 Cookie
+								rotateCookies(resp.Cookies())
+							} else {
+								fmt.Printf("[!] 重试请求失败: %v\n", err)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
 
 	fmt.Printf("[Debug Forward Resp] Status: %d, Set-Cookie: %v\n", resp.StatusCode, resp.Header["Set-Cookie"])
 
@@ -435,8 +714,6 @@ func rotateCookies(cookies []*http.Cookie) {
 	}
 
 	stateMu.Lock()
-	defer stateMu.Unlock()
-
 	// 解析当前的全局 Cookie 字段
 	cookieMap := make(map[string]string)
 	pairs := strings.Split(webvpnCookie, ";")
@@ -464,6 +741,11 @@ func rotateCookies(cookies []*http.Cookie) {
 		webvpnCookie = strings.Join(newPairs, "; ")
 		fmt.Println("[Cookie dynamic rotation] WebVPN Cookie successfully updated with new tickets")
 	}
+	stateMu.Unlock()
+
+	if changed {
+		saveCookieToFile()
+	}
 }
 
 // 供移动端（Android Kotlin）直接调用的一键登录、自适应 AES 秘钥提取与代理配置初始化接口
@@ -473,6 +755,10 @@ func CasLoginAndInit(casLoginURL string, username string, password string, webvp
 	if err != nil {
 		return "", err
 	}
+
+	stateMu.Lock()
+	mfaPassword = password
+	stateMu.Unlock()
 
 	// 初始化代理底座参数
 	InitProxy(webvpnBaseURL, result.CookieString, userAgentStr)

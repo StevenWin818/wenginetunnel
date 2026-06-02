@@ -80,6 +80,8 @@ class WebVpnService : VpnService() {
 
         // 1. 初始化 Go 核心
         try {
+            val cookieFile = java.io.File(filesDir, "webvpn_cookie.txt")
+            Webvpncore.setCookieFilePath(cookieFile.absolutePath)
             Webvpncore.initProxy(config.webvpnBaseUrl, cookie, config.userAgent)
         } catch (e: Exception) {
             Log.e("WebVpnService", "Init Go Proxy failed", e)
