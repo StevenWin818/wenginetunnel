@@ -9,52 +9,57 @@ import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.util.Log
-import webvpncore.Webvpncore
-import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
+import androidx.core.content.IntentCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import webvpncore.SessionCallback
+import webvpncore.Webvpncore
+import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 
 class WebVpnService : VpnService() {
+    @Volatile
     private var vpnInterface: ParcelFileDescriptor? = null
-    private val executorService: ExecutorService = Executors.newFixedThreadPool(2)
     private lateinit var notificationHelper: NotificationHelper
-    private var isRunning = false
+    private lateinit var securityManager: SecurityManager
+    private val isRunning = AtomicBoolean(false)
     private val notificationManager by lazy { getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager }
 
     private val serviceScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+    @Volatile
+    private var startJob: Job? = null
+    @Volatile
     private var trafficJob: Job? = null
 
     override fun onCreate() {
         super.onCreate()
         notificationHelper = NotificationHelper(this)
+        securityManager = SecurityManager(applicationContext)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val action = intent?.action
+        if (intent == null) {
+            Log.w("WebVpnService", "Service restarted with null intent, stopping safely")
+            stopVpn()
+            return START_NOT_STICKY
+        }
+
+        val action = intent.action
         if (action == "STOP") {
             stopVpn()
             return START_NOT_STICKY
         }
 
-        val config = intent?.getParcelableExtra<ProxyConfig>("config") ?: ProxyConfig()
-        val cookie = intent?.getStringExtra("cookie") ?: ""
+        val config = IntentCompat.getParcelableExtra(intent, "config", ProxyConfig::class.java) ?: ProxyConfig()
+        val cookie = intent.getStringExtra("cookie") ?: ""
+        val username = intent.getStringExtra("username") ?: ""
+        val stopPendingIntent = createStopPendingIntent()
 
-        val stopIntent = Intent(this, WebVpnService::class.java).apply {
-            setAction("STOP")
-        }
-        val stopPendingIntent = PendingIntent.getService(
-            this,
-            0,
-            stopIntent,
-            PendingIntent.FLAG_IMMUTABLE
-        )
-        
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(
                 NotificationHelper.NOTIFICATION_ID,
@@ -68,99 +73,143 @@ class WebVpnService : VpnService() {
             )
         }
 
-        startVpn(config, cookie)
-        return START_STICKY
+        startVpn(config, cookie, username)
+        return START_NOT_STICKY
     }
 
-    private fun startVpn(config: ProxyConfig, cookie: String) {
-        if (isRunning) return
-        isRunning = true
-        VpnStateManager.updateState(VpnStateManager.VpnState.CONNECTING)
-        VpnStateManager.connectionMsg.value = "正在初始化 Go 代理底座..."
-
-        // 1. 初始化 Go 核心
-        try {
-            val cookieFile = java.io.File(filesDir, "webvpn_cookie.txt")
-            Webvpncore.setCookieFilePath(cookieFile.absolutePath)
-            Webvpncore.initProxy(config.webvpnBaseUrl, cookie, config.userAgent)
-        } catch (e: Exception) {
-            Log.e("WebVpnService", "Init Go Proxy failed", e)
+    private fun startVpn(config: ProxyConfig, cookie: String, username: String) {
+        if (!isRunning.compareAndSet(false, true)) {
+            Log.w("WebVpnService", "startVpn ignored because service is already running")
+            return
         }
 
-        // 2. 启动本地代理服务器 (127.0.0.1:9999)
-        VpnStateManager.connectionMsg.value = "正在启动代理通道..."
-        executorService.submit {
+        VpnStateManager.setConnecting("正在校验连接参数...")
+
+        startJob = serviceScope.launch(Dispatchers.IO) {
             try {
-                Log.i("WebVpnService", "Starting Go Proxy Server...")
-                Webvpncore.startProxy("127.0.0.1:${config.localProxyPort}")
-            } catch (e: Exception) {
-                Log.e("WebVpnService", "Go Proxy Server error", e)
-                stopVpn()
-            }
-        }
+                // 清理历史版本残留的明文 Cookie 文件
+                runCatching { File(filesDir, "webvpn_cookie.txt").delete() }
 
-        // 3. 配置 VPN 隧道
-        VpnStateManager.connectionMsg.value = "正在配置系统 VPN 隧道..."
-        try {
-            val builder = Builder()
-                .setSession("WRD-Pass")
-                .setMtu(1500)
-                .addAddress("172.19.0.1", 24)
-                .addDnsServer("8.8.8.8")
-
-            // 根据配置实现分流逻辑
-            when (config.proxyMode) {
-                ProxyMode.ALL -> {
-                    // 占位路由：仅拦截发往一个绝对不会用到的内网 IP 的流量，以此维持 VPN 存活
-                    // 真实流量劫持全部依赖下方的 setHttpProxy
-                    builder.addRoute("10.255.255.254", 32)
-                    // 排除应用自身，防止死循环
-                    builder.addDisallowedApplication(packageName)
+                val baseUrl = config.webvpnBaseUrl.trim().trimEnd('/')
+                if (cookie.isBlank() || baseUrl.isEmpty()) {
+                    stopVpn("登录凭证或网关地址为空，请重新登录")
+                    return@launch
                 }
-                ProxyMode.BY_APP -> {
-                    builder.addRoute("10.255.255.254", 32)
-                    config.allowedApps.forEach { appPackageName ->
-                        if (appPackageName != packageName) {
+
+                if (config.proxyMode == ProxyMode.BY_IP) {
+                    stopVpn("按 IP 段分流模式暂未支持，请切换为全局或分应用模式")
+                    return@launch
+                }
+
+                val filteredAllowedApps = config.allowedApps.filter { it.isNotBlank() && it != packageName }
+                if (config.proxyMode == ProxyMode.BY_APP && filteredAllowedApps.isEmpty()) {
+                    stopVpn("分应用模式下请至少选择一个需要代理的应用")
+                    return@launch
+                }
+
+                // 1. 注册 Go -> Android 状态回调并初始化 Go 代理底座
+                VpnStateManager.connectionMsg.value = "正在初始化 Go 代理底座..."
+                Webvpncore.setSessionCallback(object : SessionCallback {
+                    override fun onCookieUpdated(newCookie: String?) {
+                        if (!newCookie.isNullOrBlank() && username.isNotBlank()) {
+                            securityManager.saveCookieForAccount(baseUrl, username, newCookie)
+                        }
+                    }
+
+                    override fun onSessionExpired(reason: String?) {
+                        Log.w("WebVpnService", "Session expired callback: $reason")
+                        stopVpn(reason?.takeIf { it.isNotBlank() } ?: "WebVPN 会话已过期，请重新登录")
+                    }
+
+                    override fun onProxyError(errMsg: String?) {
+                        Log.e("WebVpnService", "Proxy error callback: $errMsg")
+                        stopVpn("本地代理异常停止: ${errMsg ?: "未知错误"}")
+                    }
+                })
+
+                runCatching { Webvpncore.stopProxy() }
+                Webvpncore.initProxy(baseUrl, cookie, config.userAgent)
+
+                // 2. 同步绑定并启动本地代理服务器
+                if (!isRunning.get()) return@launch
+                VpnStateManager.connectionMsg.value = "正在启动代理通道..."
+                Log.i("WebVpnService", "Starting Go Proxy Server on 127.0.0.1:${config.localProxyPort}...")
+                Webvpncore.startProxy("127.0.0.1:${config.localProxyPort}")
+
+                // 3. 配置并建立系统 VPN 隧道
+                if (!isRunning.get()) return@launch
+                VpnStateManager.connectionMsg.value = "正在配置系统 VPN 隧道..."
+                val builder = Builder()
+                    .setSession("WRD-Pass")
+                    .setMtu(1500)
+                    .addAddress("172.19.0.1", 24)
+                    .addDnsServer("8.8.8.8")
+
+                when (config.proxyMode) {
+                    ProxyMode.ALL -> {
+                        builder.addRoute("10.255.255.254", 32)
+                        builder.addDisallowedApplication(packageName)
+                    }
+                    ProxyMode.BY_APP -> {
+                        builder.addRoute("10.255.255.254", 32)
+                        var addedCount = 0
+                        filteredAllowedApps.forEach { appPackageName ->
                             try {
                                 builder.addAllowedApplication(appPackageName)
+                                addedCount++
                             } catch (e: Exception) {
                                 Log.e("WebVpnService", "Package not found: $appPackageName")
                             }
                         }
+                        if (addedCount == 0) {
+                            stopVpn("所选代理应用均未安装或不可用，无法建立分应用隧道")
+                            return@launch
+                        }
                     }
+                    ProxyMode.BY_IP -> Unit
                 }
-                ProxyMode.BY_IP -> {
-                    // BY_IP 模式在纯 HTTP 代理下非常难实现，暂时移除此功能
-                    // 以后引入了 tun2socks 才能真正实现 IP 段的底层劫持
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    builder.setHttpProxy(android.net.ProxyInfo.buildDirectProxy("127.0.0.1", config.localProxyPort))
+                    Log.i("WebVpnService", "Configured HTTP Proxy to 127.0.0.1:${config.localProxyPort}")
+                } else {
+                    Log.w("WebVpnService", "HTTP Proxy via VpnService requires Android 10+ (API 29+).")
                 }
+
+                val tun = builder.establish()
+                if (tun == null) {
+                    stopVpn("建立系统 VPN 隧道失败，请确认 VPN 权限有效且无其他冲突 VPN")
+                    return@launch
+                }
+
+                if (!isRunning.get()) {
+                    runCatching { tun.close() }
+                    return@launch
+                }
+
+                vpnInterface = tun
+                Log.i("WebVpnService", "VPN Interface established with mode: ${config.proxyMode}")
+
+                // 所有关键阶段均已真实成功，才切换到 CONNECTED
+                VpnStateManager.setConnected(username.ifBlank { null })
+                startTrafficNotification()
+            } catch (e: Exception) {
+                Log.e("WebVpnService", "Start VPN failed", e)
+                stopVpn("启动连接失败: ${e.message ?: "未知错误"}")
             }
-
-            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
-                builder.setHttpProxy(android.net.ProxyInfo.buildDirectProxy("127.0.0.1", config.localProxyPort))
-                Log.i("WebVpnService", "Configured HTTP Proxy to 127.0.0.1:${config.localProxyPort}")
-            } else {
-                Log.w("WebVpnService", "HTTP Proxy via VpnService requires Android 10+ (API 29+). Transparent proxy might not work fully without tun2socks.")
-            }
-
-            vpnInterface = builder.establish()
-            Log.i("WebVpnService", "VPN Interface established with mode: ${config.proxyMode}")
-
-            // 关键：连接成功后更新状态，并启动流量监控
-            VpnStateManager.updateState(VpnStateManager.VpnState.CONNECTED)
-            startTrafficNotification()
-
-        } catch (e: Exception) {
-            Log.e("WebVpnService", "Establish TUN failed", e)
-            stopVpn()
         }
     }
 
-    private fun stopVpn() {
-        isRunning = false
+    @Synchronized
+    private fun stopVpn(errorMsg: String? = null) {
+        val wasRunning = isRunning.getAndSet(false)
+        startJob?.cancel()
+        startJob = null
         trafficJob?.cancel()
         trafficJob = null
-        
+
         try {
+            Webvpncore.setSessionCallback(null)
             Webvpncore.stopProxy()
         } catch (t: Throwable) {
             Log.e("WebVpnService", "Stop Go proxy failed", t)
@@ -173,16 +222,17 @@ class WebVpnService : VpnService() {
             Log.e("WebVpnService", "Close VPN interface failed", t)
         }
 
-        // 关键：更新全局状态，撤销前台通知
-        VpnStateManager.updateState(VpnStateManager.VpnState.DISCONNECTED)
-        
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+        if (errorMsg != null || wasRunning || VpnStateManager.vpnState.value != VpnStateManager.VpnState.DISCONNECTED) {
+            VpnStateManager.setDisconnected(errorMsg)
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             stopForeground(STOP_FOREGROUND_REMOVE)
         } else {
             @Suppress("DEPRECATION")
             stopForeground(true)
         }
-        
+
         stopSelf()
     }
 
@@ -190,39 +240,38 @@ class WebVpnService : VpnService() {
         stopVpn() // 确保 Service 被系统杀死时也会断开
         serviceScope.cancel()
         super.onDestroy()
-        executorService.shutdownNow()
     }
 
     override fun onRevoke() {
-        stopVpn()
+        stopVpn("系统已收回 VPN 权限")
         super.onRevoke()
+    }
+
+    private fun createStopPendingIntent(): PendingIntent {
+        val stopIntent = Intent(this, WebVpnService::class.java).apply {
+            action = "STOP"
+        }
+        return PendingIntent.getService(this, 0, stopIntent, PendingIntent.FLAG_IMMUTABLE)
+    }
+
+    private fun readUidTraffic(): Pair<Long, Long> {
+        val uid = android.os.Process.myUid()
+        val unsupported = android.net.TrafficStats.UNSUPPORTED.toLong()
+        val tx = android.net.TrafficStats.getUidTxBytes(uid).let { if (it == unsupported) 0L else it }
+        val rx = android.net.TrafficStats.getUidRxBytes(uid).let { if (it == unsupported) 0L else it }
+        return tx to rx
     }
 
     private fun startTrafficNotification() {
         trafficJob?.cancel()
-        
-        val stopIntent = Intent(this, WebVpnService::class.java).apply {
-            action = "STOP"
-        }
-        val stopPendingIntent = PendingIntent.getService(
-            this,
-            0,
-            stopIntent,
-            PendingIntent.FLAG_IMMUTABLE
-        )
+        val stopPendingIntent = createStopPendingIntent()
 
         trafficJob = serviceScope.launch {
-            var lastTx = android.net.TrafficStats.getUidTxBytes(android.os.Process.myUid())
-            var lastRx = android.net.TrafficStats.getUidRxBytes(android.os.Process.myUid())
-            if (lastTx == android.net.TrafficStats.UNSUPPORTED.toLong()) lastTx = 0L
-            if (lastRx == android.net.TrafficStats.UNSUPPORTED.toLong()) lastRx = 0L
+            var (lastTx, lastRx) = readUidTraffic()
 
-            while (isRunning && VpnStateManager.isConnected()) {
+            while (isRunning.get() && VpnStateManager.isConnected()) {
                 delay(1000L)
-                var currentTx = android.net.TrafficStats.getUidTxBytes(android.os.Process.myUid())
-                var currentRx = android.net.TrafficStats.getUidRxBytes(android.os.Process.myUid())
-                if (currentTx == android.net.TrafficStats.UNSUPPORTED.toLong()) currentTx = 0L
-                if (currentRx == android.net.TrafficStats.UNSUPPORTED.toLong()) currentRx = 0L
+                val (currentTx, currentRx) = readUidTraffic()
 
                 val txSpeed = if (currentTx >= lastTx) currentTx - lastTx else 0L
                 val rxSpeed = if (currentRx >= lastRx) currentRx - lastRx else 0L

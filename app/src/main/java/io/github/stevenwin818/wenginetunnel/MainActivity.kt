@@ -121,25 +121,43 @@ class MainActivity : ComponentActivity() {
                 var config by remember { mutableStateOf(securityManager.getConfig()) }
                 var showMfaDialog by remember { mutableStateOf(false) }
                 var mfaExecution by remember { mutableStateOf("") }
+                var pendingVpnStart by remember { mutableStateOf<Pair<String, String>?>(null) }
+
+                val startWebVpnService = { cookie: String, username: String ->
+                    val serviceIntent = Intent(this@MainActivity, WebVpnService::class.java).apply {
+                        putExtra("config", config)
+                        putExtra("cookie", cookie)
+                        putExtra("username", username)
+                    }
+                    startForegroundService(serviceIntent)
+                }
 
                 val vpnLauncher = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.StartActivityForResult()
                 ) { result ->
+                    val pending = pendingVpnStart
+                    pendingVpnStart = null
                     if (result.resultCode == RESULT_OK) {
-                        Toast.makeText(this@MainActivity, "VPN 权限已获取，请再次点击连接", Toast.LENGTH_SHORT).show()
+                        if (pending != null) {
+                            startWebVpnService(pending.first, pending.second)
+                        } else {
+                            VpnStateManager.setDisconnected()
+                            Toast.makeText(this@MainActivity, "VPN 权限已获取，请再次点击连接", Toast.LENGTH_SHORT).show()
+                        }
+                    } else {
+                        val msg = "未授予 VPN 权限，连接已取消"
+                        VpnStateManager.setDisconnected(msg)
+                        Toast.makeText(this@MainActivity, msg, Toast.LENGTH_SHORT).show()
                     }
                 }
 
-                val launchVpn = { cookie: String ->
+                val launchVpn = { cookie: String, username: String ->
                     val intent = VpnService.prepare(this@MainActivity)
                     if (intent != null) {
+                        pendingVpnStart = cookie to username
                         vpnLauncher.launch(intent)
                     } else {
-                        val serviceIntent = Intent(this@MainActivity, WebVpnService::class.java).apply {
-                            putExtra("config", config)
-                            putExtra("cookie", cookie)
-                        }
-                        startForegroundService(serviceIntent)
+                        startWebVpnService(cookie, username)
                     }
                 }
 
@@ -169,10 +187,14 @@ class MainActivity : ComponentActivity() {
                                 initialPass = securityManager.getPassword() ?: "",
                                 onConfigChange = { config = it; securityManager.saveConfig(it) },
                                 onConnect = { user, pass ->
+                                    if (VpnStateManager.vpnState.value != VpnStateManager.VpnState.DISCONNECTED) {
+                                        return@LoginScreen
+                                    }
+                                    VpnStateManager.setConnecting("正在准备登录...")
                                     lifecycleScope.launch {
                                         val casUrl = config.casLoginUrl
-                                        when (val result = loginManager.login(config.webvpnBaseUrl, casUrl, user, pass)) {
-                                            is LoginResult.Success -> launchVpn(result.cookie)
+                                        when (val result = loginManager.login(config.webvpnBaseUrl, casUrl, user, pass, config.userAgent)) {
+                                            is LoginResult.Success -> launchVpn(result.cookie, result.username)
                                             is LoginResult.MfaRequired -> {
                                                 mfaExecution = result.execution
                                                 showMfaDialog = true
@@ -186,6 +208,14 @@ class MainActivity : ComponentActivity() {
                                         action = "STOP"
                                     }
                                     startService(serviceIntent)
+                                },
+                                onClearSessions = {
+                                    securityManager.clearAllSessions()
+                                    VpnStateManager.clearError()
+                                    lifecycleScope.launch(Dispatchers.IO) {
+                                        runCatching { webvpncore.Webvpncore.resetSession() }
+                                    }
+                                    Toast.makeText(this@MainActivity, "已清除本地账号与会话缓存", Toast.LENGTH_SHORT).show()
                                 }
                             )
                             1 -> SplitSettingsScreen(
@@ -197,24 +227,34 @@ class MainActivity : ComponentActivity() {
 
                     if (showMfaDialog) {
                         MfaDialog(
-                            onDismiss = { showMfaDialog = false },
-                            onSendSms = {
-                                val user = securityManager.getUsername() ?: ""
-                                val success = loginManager.sendSms(user)
-                                if (success) {
-                                    Toast.makeText(this@MainActivity, "验证码已发送", Toast.LENGTH_SHORT).show()
-                                }
-                                success
+                            onDismiss = {
+                                showMfaDialog = false
+                                lifecycleScope.launch { loginManager.cancelMfa() }
                             },
-                            onSubmit = { code ->
+                            onSendSms = {
+                                val res = loginManager.sendSms()
+                                if (res.isSuccess) {
+                                    Toast.makeText(this@MainActivity, "验证码已发送", Toast.LENGTH_SHORT).show()
+                                    true
+                                } else {
+                                    val err = res.exceptionOrNull()?.message ?: "发送验证码失败"
+                                    Toast.makeText(this@MainActivity, err, Toast.LENGTH_LONG).show()
+                                    false
+                                }
+                            },
+                            onSubmit = { code, onDone ->
                                 lifecycleScope.launch {
                                     when (val result = loginManager.submitMfa(mfaExecution, code)) {
                                         is LoginResult.Success -> {
+                                            onDone()
                                             showMfaDialog = false
-                                            launchVpn(result.cookie)
+                                            launchVpn(result.cookie, result.username)
                                         }
-                                        is LoginResult.Error -> Toast.makeText(this@MainActivity, result.message, Toast.LENGTH_LONG).show()
-                                        else -> {}
+                                        is LoginResult.Error -> {
+                                            onDone()
+                                            Toast.makeText(this@MainActivity, result.message, Toast.LENGTH_LONG).show()
+                                        }
+                                        else -> onDone()
                                     }
                                 }
                             }
@@ -229,7 +269,15 @@ class MainActivity : ComponentActivity() {
 
 @OptIn(ExperimentalComposeUiApi::class)
 @Composable
-fun LoginScreen(config: ProxyConfig, initialUser: String, initialPass: String, onConfigChange: (ProxyConfig) -> Unit, onConnect: (String, String) -> Unit, onDisconnect: () -> Unit) {
+fun LoginScreen(
+    config: ProxyConfig,
+    initialUser: String,
+    initialPass: String,
+    onConfigChange: (ProxyConfig) -> Unit,
+    onConnect: (String, String) -> Unit,
+    onDisconnect: () -> Unit,
+    onClearSessions: () -> Unit
+) {
     var user by remember { mutableStateOf(initialUser) }
     var pass by remember { mutableStateOf(initialPass) }
     var passwordVisible by remember { mutableStateOf(false) }
@@ -239,7 +287,10 @@ fun LoginScreen(config: ProxyConfig, initialUser: String, initialPass: String, o
 
     val vpnState by VpnStateManager.vpnState.collectAsState()
     val connectionMsg by VpnStateManager.connectionMsg.collectAsState()
+    val lastError by VpnStateManager.lastError.collectAsState()
+    val connectedUser by VpnStateManager.connectedUser.collectAsState()
     val traffic by VpnStateManager.trafficStats.collectAsState()
+    val isDisconnected = vpnState == VpnStateManager.VpnState.DISCONNECTED
 
     Column(modifier = Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.Center) {
         Text("WRD-Pass", style = MaterialTheme.typography.headlineLarge)
@@ -249,11 +300,26 @@ fun LoginScreen(config: ProxyConfig, initialUser: String, initialPass: String, o
             text = when (vpnState) {
                 VpnStateManager.VpnState.DISCONNECTED -> "当前状态：未连接"
                 VpnStateManager.VpnState.CONNECTING -> "当前状态：${connectionMsg.ifEmpty { "连接中..." }}"
-                VpnStateManager.VpnState.CONNECTED -> "当前状态：已连接 🟢"
+                VpnStateManager.VpnState.CONNECTED -> {
+                    if (!connectedUser.isNullOrBlank()) {
+                        "当前状态：已连接 ($connectedUser) 🟢"
+                    } else {
+                        "当前状态：已连接 🟢"
+                    }
+                }
             },
             color = if (vpnState == VpnStateManager.VpnState.CONNECTED) Color(0xFF4CAF50) else Color.Gray,
             style = MaterialTheme.typography.bodyMedium
         )
+
+        if (isDisconnected && !lastError.isNullOrBlank()) {
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = lastError ?: "",
+                color = MaterialTheme.colorScheme.error,
+                style = MaterialTheme.typography.bodySmall
+            )
+        }
 
         if (vpnState == VpnStateManager.VpnState.CONNECTED) {
             Spacer(modifier = Modifier.height(4.dp))
@@ -269,6 +335,7 @@ fun LoginScreen(config: ProxyConfig, initialUser: String, initialPass: String, o
         TextField(
             value = config.webvpnBaseUrl, 
             onValueChange = { onConfigChange(config.copy(webvpnBaseUrl = it)) }, 
+            enabled = isDisconnected,
             label = { Text("WebVPN 地址") }, 
             modifier = Modifier.fillMaxWidth()
         )
@@ -287,6 +354,7 @@ fun LoginScreen(config: ProxyConfig, initialUser: String, initialPass: String, o
         TextField(
             value = user, 
             onValueChange = { user = it }, 
+            enabled = isDisconnected,
             label = { Text("用户名") }, 
             modifier = Modifier
                 .fillMaxWidth()
@@ -308,6 +376,7 @@ fun LoginScreen(config: ProxyConfig, initialUser: String, initialPass: String, o
         TextField(
             value = pass, 
             onValueChange = { pass = it }, 
+            enabled = isDisconnected,
             label = { Text("密码") },
             visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
@@ -329,7 +398,7 @@ fun LoginScreen(config: ProxyConfig, initialUser: String, initialPass: String, o
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Button(
                 onClick = { onConnect(user, pass) },
-                enabled = vpnState == VpnStateManager.VpnState.DISCONNECTED,
+                enabled = isDisconnected,
                 modifier = Modifier.weight(1f)
             ) {
                 Text("连接")
@@ -337,11 +406,25 @@ fun LoginScreen(config: ProxyConfig, initialUser: String, initialPass: String, o
             Spacer(modifier = Modifier.width(16.dp))
             Button(
                 onClick = { onDisconnect() },
-                enabled = vpnState != VpnStateManager.VpnState.DISCONNECTED,
+                enabled = !isDisconnected,
                 modifier = Modifier.weight(1f)
             ) {
                 Text("断开")
             }
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        TextButton(
+            onClick = {
+                user = ""
+                pass = ""
+                onClearSessions()
+            },
+            enabled = isDisconnected,
+            modifier = Modifier.align(Alignment.End)
+        ) {
+            Text("清除登录缓存 / 切换账号")
         }
     }
 }
@@ -394,8 +477,8 @@ fun SplitSettingsScreen(config: ProxyConfig, onConfigChange: (ProxyConfig) -> Un
                 RadioButton(selected = config.proxyMode == ProxyMode.BY_APP, onClick = { onConfigChange(config.copy(proxyMode = ProxyMode.BY_APP)) })
                 Text("分应用")
                 Spacer(modifier = Modifier.width(8.dp))
-                RadioButton(selected = config.proxyMode == ProxyMode.BY_IP, onClick = { onConfigChange(config.copy(proxyMode = ProxyMode.BY_IP)) })
-                Text("按IP段")
+                RadioButton(selected = config.proxyMode == ProxyMode.BY_IP, onClick = {}, enabled = false)
+                Text("按IP段(暂未支持)", color = Color.Gray)
             }
 
             Spacer(modifier = Modifier.height(16.dp))
@@ -435,6 +518,12 @@ fun SplitSettingsScreen(config: ProxyConfig, onConfigChange: (ProxyConfig) -> Un
                 }
                 ProxyMode.BY_IP -> {
                     Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "按 IP 段分流模式暂未支持，请先切换为“全局”或“分应用”模式后再连接。",
+                            color = MaterialTheme.colorScheme.error,
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
                         Text("名单 (CIDR IP段，每行一个)：", style = MaterialTheme.typography.titleMedium)
                         Spacer(modifier = Modifier.height(8.dp))
                         TextField(
@@ -563,9 +652,15 @@ fun AppSelectionScreen(
 }
 
 @Composable
-fun MfaDialog(onDismiss: () -> Unit, onSendSms: suspend () -> Boolean, onSubmit: (String) -> Unit) {
+fun MfaDialog(
+    onDismiss: () -> Unit,
+    onSendSms: suspend () -> Boolean,
+    onSubmit: (String, () -> Unit) -> Unit
+) {
     var code by remember { mutableStateOf("") }
     var countdown by remember { mutableIntStateOf(0) }
+    var isSendingSms by remember { mutableStateOf(false) }
+    var isSubmitting by remember { mutableStateOf(false) }
     val coroutineScope = rememberCoroutineScope()
 
     LaunchedEffect(countdown) {
@@ -576,27 +671,41 @@ fun MfaDialog(onDismiss: () -> Unit, onSendSms: suspend () -> Boolean, onSubmit:
     }
 
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!isSubmitting) onDismiss() },
         title = { Text("安全验证") },
         text = {
             Column {
                 Text("您的账号需要二次验证")
                 Spacer(modifier = Modifier.height(8.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    TextField(value = code, onValueChange = { code = it }, label = { Text("验证码") }, modifier = Modifier.weight(1f))
+                    TextField(
+                        value = code,
+                        onValueChange = { code = it },
+                        enabled = !isSubmitting,
+                        label = { Text("验证码") },
+                        modifier = Modifier.weight(1f)
+                    )
                     Button(
                         onClick = {
+                            if (isSendingSms) return@Button
+                            isSendingSms = true
                             coroutineScope.launch {
-                                if (onSendSms()) {
-                                    countdown = 120
+                                try {
+                                    if (onSendSms()) {
+                                        countdown = 120
+                                    }
+                                } finally {
+                                    isSendingSms = false
                                 }
                             }
                         },
-                        enabled = countdown == 0,
+                        enabled = countdown == 0 && !isSendingSms && !isSubmitting,
                         modifier = Modifier.padding(start = 8.dp)
                     ) {
                         if (countdown > 0) {
                             Text("${countdown}s")
+                        } else if (isSendingSms) {
+                            Text("发送中")
                         } else {
                             Text("获取")
                         }
@@ -604,7 +713,25 @@ fun MfaDialog(onDismiss: () -> Unit, onSendSms: suspend () -> Boolean, onSubmit:
                 }
             }
         },
-        confirmButton = { Button(onClick = { onSubmit(code) }) { Text("验证") } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } }
+        confirmButton = {
+            Button(
+                onClick = {
+                    if (isSubmitting) return@Button
+                    isSubmitting = true
+                    onSubmit(code) { isSubmitting = false }
+                },
+                enabled = code.isNotBlank() && !isSubmitting
+            ) {
+                Text(if (isSubmitting) "验证中..." else "验证")
+            }
+        },
+        dismissButton = {
+            TextButton(
+                onClick = onDismiss,
+                enabled = !isSubmitting
+            ) {
+                Text("取消")
+            }
+        }
     )
 }

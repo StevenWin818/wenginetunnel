@@ -1,8 +1,17 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.parcelize)
     alias(libs.plugins.kotlin.compose)
+}
+
+val localProperties = Properties().apply {
+    val localPropertiesFile = rootProject.file("local.properties")
+    if (localPropertiesFile.exists()) {
+        localPropertiesFile.inputStream().use { load(it) }
+    }
 }
 
 android {
@@ -24,8 +33,21 @@ android {
         }
     }
 
+    signingConfigs {
+        create("release") {
+            val releaseKey = localProperties.getProperty("RELEASE_KEY")
+            if (!releaseKey.isNullOrBlank()) {
+                storeFile = rootProject.file(releaseKey)
+            }
+            storePassword = localProperties.getProperty("STORE_PASSWORD")
+            keyAlias = localProperties.getProperty("KEY_ALIAS")
+            keyPassword = localProperties.getProperty("KEY_PASSWORD")
+        }
+    }
+
     buildTypes {
         release {
+            signingConfig = signingConfigs.getByName("release")
             isMinifyEnabled = true     // 开启代码混淆和无用代码剔除
             isShrinkResources = true   // 剔除无用的图片等资源
             proguardFiles(

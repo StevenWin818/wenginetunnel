@@ -13,24 +13,47 @@ object VpnStateManager {
     private val _vpnState = MutableStateFlow(VpnState.DISCONNECTED)
     val vpnState: StateFlow<VpnState> = _vpnState
 
-    // 新增：连接进度详情
+    // 连接进度详情
     val connectionMsg = MutableStateFlow("")
 
-    // 新增：流量状态
+    // 最近一次失败/断开的错误信息
+    val lastError = MutableStateFlow<String?>(null)
+
+    // 当前已连接的账号用户名
+    val connectedUser = MutableStateFlow<String?>(null)
+
+    // 流量状态
     val trafficStats = MutableStateFlow(TrafficStats())
 
     enum class VpnState {
         DISCONNECTED, CONNECTING, CONNECTED
     }
 
-    fun updateState(newState: VpnState) {
-        _vpnState.value = newState
-        if (newState == VpnState.DISCONNECTED) {
-            trafficStats.value = TrafficStats()
-            connectionMsg.value = ""
-        }
+    fun setConnecting(message: String) {
+        lastError.value = null
+        connectionMsg.value = message
+        _vpnState.value = VpnState.CONNECTING
     }
-    
+
+    fun setConnected(username: String?) {
+        lastError.value = null
+        connectionMsg.value = ""
+        connectedUser.value = username
+        _vpnState.value = VpnState.CONNECTED
+    }
+
+    fun setDisconnected(error: String? = null) {
+        _vpnState.value = VpnState.DISCONNECTED
+        trafficStats.value = TrafficStats()
+        connectionMsg.value = ""
+        connectedUser.value = null
+        lastError.value = error
+    }
+
+    fun clearError() {
+        lastError.value = null
+    }
+
     fun isConnected() = _vpnState.value == VpnState.CONNECTED
 }
 
