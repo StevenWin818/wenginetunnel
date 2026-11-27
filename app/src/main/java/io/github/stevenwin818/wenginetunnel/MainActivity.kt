@@ -1,8 +1,11 @@
 package io.github.stevenwin818.wenginetunnel
 
 import android.content.Intent
+import android.hardware.biometrics.BiometricManager
+import android.hardware.biometrics.BiometricPrompt
 import android.net.VpnService
 import android.os.Bundle
+import android.os.CancellationSignal
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.enableEdgeToEdge
@@ -17,10 +20,16 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -30,12 +39,11 @@ import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -49,9 +57,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.launch
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.clickable
@@ -109,6 +120,47 @@ class MainActivity : ComponentActivity() {
     private lateinit var securityManager: SecurityManager
     private lateinit var loginManager: LoginManager
 
+    private fun authenticateForPasswordReveal(
+        onSuccess: () -> Unit,
+        onMessage: (String) -> Unit
+    ) {
+        val authenticators = BiometricManager.Authenticators.BIOMETRIC_STRONG or
+            BiometricManager.Authenticators.BIOMETRIC_WEAK or
+            BiometricManager.Authenticators.DEVICE_CREDENTIAL
+        val biometricManager = getSystemService(BiometricManager::class.java)
+        if (biometricManager == null || biometricManager.canAuthenticate(authenticators) != BiometricManager.BIOMETRIC_SUCCESS) {
+            onMessage("设备未设置指纹、面部或锁屏密码，无法查看已保存的密码，可直接连接或清空重新输入")
+            return
+        }
+
+        val prompt = BiometricPrompt.Builder(this)
+            .setTitle("验证身份以查看密码")
+            .setSubtitle("请使用指纹、面部识别或设备锁屏密码")
+            .setAllowedAuthenticators(authenticators)
+            .build()
+
+        prompt.authenticate(
+            CancellationSignal(),
+            mainExecutor,
+            object : BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult?) {
+                    onSuccess()
+                }
+
+                override fun onAuthenticationError(errorCode: Int, errString: CharSequence?) {
+                    if (errorCode != BiometricPrompt.BIOMETRIC_ERROR_USER_CANCELED &&
+                        errorCode != BiometricPrompt.BIOMETRIC_ERROR_CANCELED) {
+                        onMessage(errString?.toString() ?: "身份验证失败")
+                    }
+                }
+
+                override fun onAuthenticationFailed() {
+                    onMessage("验证未通过，请重试")
+                }
+            }
+        )
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
@@ -119,9 +171,22 @@ class MainActivity : ComponentActivity() {
             WrdPassTheme {
                 var currentTab by remember { mutableIntStateOf(0) }
                 var config by remember { mutableStateOf(securityManager.getConfig()) }
+                var savedAccounts by remember { mutableStateOf(securityManager.getSavedAccounts()) }
+                var activeUser by remember { mutableStateOf(securityManager.getUsername() ?: "") }
+                var activePass by remember { mutableStateOf(securityManager.getPassword() ?: "") }
+                var accountSyncNonce by remember { mutableIntStateOf(0) }
+                var loginLockNonce by remember { mutableIntStateOf(0) }
+                var showAccountDialog by remember { mutableStateOf(false) }
                 var showMfaDialog by remember { mutableStateOf(false) }
                 var mfaExecution by remember { mutableStateOf("") }
                 var pendingVpnStart by remember { mutableStateOf<Pair<String, String>?>(null) }
+
+                val refreshAccountsAndLock = {
+                    savedAccounts = securityManager.getSavedAccounts()
+                    activeUser = securityManager.getUsername() ?: ""
+                    activePass = securityManager.getPassword() ?: ""
+                    loginLockNonce += 1
+                }
 
                 val startWebVpnService = { cookie: String, username: String ->
                     val serviceIntent = Intent(this@MainActivity, WebVpnService::class.java).apply {
@@ -183,8 +248,11 @@ class MainActivity : ComponentActivity() {
                         when (currentTab) {
                             0 -> LoginScreen(
                                 config = config,
-                                initialUser = securityManager.getUsername() ?: "",
-                                initialPass = securityManager.getPassword() ?: "",
+                                initialUser = activeUser,
+                                initialPass = activePass,
+                                accountSyncNonce = accountSyncNonce,
+                                loginLockNonce = loginLockNonce,
+                                savedAccounts = savedAccounts,
                                 onConfigChange = { config = it; securityManager.saveConfig(it) },
                                 onConnect = { user, pass ->
                                     if (VpnStateManager.vpnState.value != VpnStateManager.VpnState.DISCONNECTED) {
@@ -194,7 +262,10 @@ class MainActivity : ComponentActivity() {
                                     lifecycleScope.launch {
                                         val casUrl = config.casLoginUrl
                                         when (val result = loginManager.login(config.webvpnBaseUrl, casUrl, user, pass, config.userAgent)) {
-                                            is LoginResult.Success -> launchVpn(result.cookie, result.username)
+                                            is LoginResult.Success -> {
+                                                refreshAccountsAndLock()
+                                                launchVpn(result.cookie, result.username)
+                                            }
                                             is LoginResult.MfaRequired -> {
                                                 mfaExecution = result.execution
                                                 showMfaDialog = true
@@ -209,13 +280,14 @@ class MainActivity : ComponentActivity() {
                                     }
                                     startService(serviceIntent)
                                 },
-                                onClearSessions = {
-                                    securityManager.clearAllSessions()
-                                    VpnStateManager.clearError()
-                                    lifecycleScope.launch(Dispatchers.IO) {
-                                        runCatching { webvpncore.Webvpncore.resetSession() }
-                                    }
-                                    Toast.makeText(this@MainActivity, "已清除本地账号与会话缓存", Toast.LENGTH_SHORT).show()
+                                onOpenAccountSwitcher = { showAccountDialog = true },
+                                onRequestBiometricUnlock = { onUnlocked ->
+                                    authenticateForPasswordReveal(
+                                        onSuccess = onUnlocked,
+                                        onMessage = { msg ->
+                                            Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+                                        }
+                                    )
                                 }
                             )
                             1 -> SplitSettingsScreen(
@@ -248,6 +320,7 @@ class MainActivity : ComponentActivity() {
                                         is LoginResult.Success -> {
                                             onDone()
                                             showMfaDialog = false
+                                            refreshAccountsAndLock()
                                             launchVpn(result.cookie, result.username)
                                         }
                                         is LoginResult.Error -> {
@@ -260,11 +333,154 @@ class MainActivity : ComponentActivity() {
                             }
                         )
                     }
+                    if (showAccountDialog) {
+                        AccountSwitcherDialog(
+                            accounts = savedAccounts,
+                            currentUsername = activeUser,
+                            onDismiss = { showAccountDialog = false },
+                            onSelectAccount = { account ->
+                                val selected = securityManager.selectAccount(account.username) ?: account
+                                savedAccounts = securityManager.getSavedAccounts()
+                                activeUser = selected.username
+                                activePass = selected.password
+                                accountSyncNonce += 1
+                                VpnStateManager.clearError()
+                                lifecycleScope.launch(Dispatchers.IO) {
+                                    runCatching { webvpncore.Webvpncore.resetSession() }
+                                }
+                                showAccountDialog = false
+                                Toast.makeText(this@MainActivity, "已切换账号：${selected.username}", Toast.LENGTH_SHORT).show()
+                            },
+                            onDeleteAccount = { account ->
+                                val remaining = securityManager.removeAccount(config.webvpnBaseUrl, account.username)
+                                savedAccounts = remaining
+                                if (activeUser == account.username) {
+                                    activeUser = securityManager.getUsername() ?: ""
+                                    activePass = securityManager.getPassword() ?: ""
+                                    accountSyncNonce += 1
+                                }
+                                VpnStateManager.clearError()
+                                lifecycleScope.launch(Dispatchers.IO) {
+                                    runCatching { webvpncore.Webvpncore.resetSession() }
+                                }
+                            },
+                            onUseNewAccount = {
+                                activeUser = ""
+                                activePass = ""
+                                accountSyncNonce += 1
+                                VpnStateManager.clearError()
+                                lifecycleScope.launch(Dispatchers.IO) {
+                                    runCatching { webvpncore.Webvpncore.resetSession() }
+                                }
+                                showAccountDialog = false
+                            },
+                            onClearAll = {
+                                securityManager.clearAllSessions()
+                                savedAccounts = emptyList()
+                                activeUser = ""
+                                activePass = ""
+                                accountSyncNonce += 1
+                                VpnStateManager.clearError()
+                                lifecycleScope.launch(Dispatchers.IO) {
+                                    runCatching { webvpncore.Webvpncore.resetSession() }
+                                }
+                                showAccountDialog = false
+                                Toast.makeText(this@MainActivity, "已清除全部本地账号与会话缓存", Toast.LENGTH_SHORT).show()
+                            }
+                        )
+                    }
                 }
             }
         }
     }
 
+}
+
+@Composable
+fun AccountSwitcherDialog(
+    accounts: List<SavedAccount>,
+    currentUsername: String,
+    onDismiss: () -> Unit,
+    onSelectAccount: (SavedAccount) -> Unit,
+    onDeleteAccount: (SavedAccount) -> Unit,
+    onUseNewAccount: () -> Unit,
+    onClearAll: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("账号管理与切换") },
+        text = {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                if (accounts.isEmpty()) {
+                    Text(
+                        text = "暂无已保存的账号，登录成功后会自动安全保存（按账号隔离会话 Cookie）。",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = Color.Gray
+                    )
+                } else {
+                    LazyColumn(modifier = Modifier.fillMaxWidth().heightIn(max = 260.dp)) {
+                        items(accounts, key = { it.username }) { account ->
+                            val isSelected = account.username == currentUsername
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { onSelectAccount(account) }
+                                    .padding(vertical = 8.dp, horizontal = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = if (isSelected) Icons.Filled.Check else Icons.Filled.Person,
+                                    contentDescription = null,
+                                    tint = if (isSelected) MaterialTheme.colorScheme.primary else Color.Gray
+                                )
+                                Spacer(modifier = Modifier.width(12.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = account.username,
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        color = if (isSelected) MaterialTheme.colorScheme.primary else Color.Unspecified
+                                    )
+                                    Text(
+                                        text = if (isSelected) "当前选中" else "点击切换",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = Color.Gray
+                                    )
+                                }
+                                IconButton(onClick = { onDeleteAccount(account) }) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Delete,
+                                        contentDescription = "删除账号 ${account.username}",
+                                        tint = MaterialTheme.colorScheme.error
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    TextButton(onClick = onUseNewAccount) {
+                        Icon(Icons.Filled.Add, contentDescription = null)
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("使用其他账号")
+                    }
+                    if (accounts.isNotEmpty()) {
+                        TextButton(onClick = onClearAll) {
+                            Text("清空全部", color = MaterialTheme.colorScheme.error)
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("关闭")
+            }
+        }
+    )
 }
 
 @OptIn(ExperimentalComposeUiApi::class)
@@ -273,14 +489,52 @@ fun LoginScreen(
     config: ProxyConfig,
     initialUser: String,
     initialPass: String,
+    accountSyncNonce: Int,
+    loginLockNonce: Int,
+    savedAccounts: List<SavedAccount>,
     onConfigChange: (ProxyConfig) -> Unit,
     onConnect: (String, String) -> Unit,
     onDisconnect: () -> Unit,
-    onClearSessions: () -> Unit
+    onOpenAccountSwitcher: () -> Unit,
+    onRequestBiometricUnlock: (() -> Unit) -> Unit
 ) {
     var user by remember { mutableStateOf(initialUser) }
     var pass by remember { mutableStateOf(initialPass) }
-    var passwordVisible by remember { mutableStateOf(false) }
+    var isStoredPasswordLocked by remember { mutableStateOf(initialPass.isNotEmpty()) }
+    var passwordVisible by remember { mutableStateOf(initialPass.isEmpty()) }
+
+    LaunchedEffect(accountSyncNonce) {
+        if (accountSyncNonce > 0) {
+            user = initialUser
+            pass = initialPass
+            isStoredPasswordLocked = initialPass.isNotEmpty()
+            passwordVisible = initialPass.isEmpty()
+        }
+    }
+
+    LaunchedEffect(loginLockNonce) {
+        if (loginLockNonce > 0 && pass.isNotEmpty()) {
+            isStoredPasswordLocked = true
+            passwordVisible = false
+        }
+    }
+
+    // 退出界面/切入后台时自动隐藏并重新锁定已保存密码
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP && pass.isNotEmpty()) {
+                passwordVisible = false
+                if (savedAccounts.any { it.username == user.trim() && it.password == pass }) {
+                    isStoredPasswordLocked = true
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
 
     val autofill = LocalAutofill.current
     val autofillTree = LocalAutofillTree.current
@@ -353,7 +607,17 @@ fun LoginScreen(
         
         TextField(
             value = user, 
-            onValueChange = { user = it }, 
+            onValueChange = { newUser ->
+                user = newUser
+                val matched = savedAccounts.firstOrNull { it.username == newUser.trim() }
+                if (matched != null && matched.password == pass && pass.isNotEmpty()) {
+                    // 仅当保持原已保存密码时维持锁定状态
+                } else if (isStoredPasswordLocked) {
+                    pass = ""
+                    isStoredPasswordLocked = false
+                    passwordVisible = true
+                }
+            }, 
             enabled = isDisconnected,
             label = { Text("用户名") }, 
             modifier = Modifier
@@ -364,26 +628,60 @@ fun LoginScreen(
         
         Spacer(modifier = Modifier.height(8.dp))
         
-        // 密码输入框 (支持 Autofill Password + 掩码)
+        // 密码输入框 (支持 Autofill Password；输入时可见，退出再进入后锁定不可见，需指纹/面部解锁查看)
         val passAutofillNode = remember {
             AutofillNode(
                 autofillTypes = listOf(AutofillType.Password),
-                onFill = { pass = it }
+                onFill = {
+                    pass = it
+                    isStoredPasswordLocked = false
+                    passwordVisible = true
+                }
             )
         }
         autofillTree += passAutofillNode
 
         TextField(
             value = pass, 
-            onValueChange = { pass = it }, 
+            onValueChange = { newVal ->
+                if (isStoredPasswordLocked) {
+                    val nextInput = if (newVal.startsWith(pass) && newVal.length > pass.length) {
+                        newVal.substring(pass.length)
+                    } else {
+                        ""
+                    }
+                    pass = nextInput
+                    isStoredPasswordLocked = false
+                    passwordVisible = true
+                } else {
+                    pass = newVal
+                }
+            }, 
             enabled = isDisconnected,
             label = { Text("密码") },
-            visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
+            visualTransformation = if (passwordVisible && !isStoredPasswordLocked) VisualTransformation.None else PasswordVisualTransformation(),
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
             trailingIcon = {
-                val image = if (passwordVisible) Icons.Filled.Visibility else Icons.Filled.VisibilityOff
-                val description = if (passwordVisible) "隐藏密码" else "显示密码"
-                IconButton(onClick = { passwordVisible = !passwordVisible }) {
+                val image = when {
+                    isStoredPasswordLocked -> Icons.Filled.Lock
+                    passwordVisible -> Icons.Filled.Visibility
+                    else -> Icons.Filled.VisibilityOff
+                }
+                val description = when {
+                    isStoredPasswordLocked -> "验证指纹或面部以查看密码"
+                    passwordVisible -> "隐藏密码"
+                    else -> "显示密码"
+                }
+                IconButton(onClick = {
+                    if (isStoredPasswordLocked) {
+                        onRequestBiometricUnlock {
+                            isStoredPasswordLocked = false
+                            passwordVisible = true
+                        }
+                    } else {
+                        passwordVisible = !passwordVisible
+                    }
+                }) {
                     Icon(imageVector = image, contentDescription = description)
                 }
             },
@@ -415,16 +713,18 @@ fun LoginScreen(
 
         Spacer(modifier = Modifier.height(8.dp))
 
-        TextButton(
-            onClick = {
-                user = ""
-                pass = ""
-                onClearSessions()
-            },
-            enabled = isDisconnected,
-            modifier = Modifier.align(Alignment.End)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.Center
         ) {
-            Text("清除登录缓存 / 切换账号")
+            TextButton(
+                onClick = onOpenAccountSwitcher,
+                enabled = isDisconnected
+            ) {
+                Icon(Icons.Filled.Person, contentDescription = null)
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(if (savedAccounts.isNotEmpty()) "切换 / 管理账号 (${savedAccounts.size})" else "账号管理")
+            }
         }
     }
 }

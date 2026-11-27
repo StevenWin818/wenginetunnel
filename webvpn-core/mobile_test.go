@@ -758,5 +758,195 @@ func TestVerifySessionReusesExistingClientConnection(t *testing.T) {
 	}
 }
 
+func TestProcessForwardGetRequestTriggersSelfHeal(t *testing.T) {
+	defer ResetSession()
+
+	var healed atomic.Bool
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/http/"):
+			c, err := r.Cookie("wengine_vpn_ticket")
+			if err != nil || c.Value != "freshTicket" {
+				http.Redirect(w, r, "/users/sign_in", http.StatusFound)
+				return
+			}
+			w.Header().Set("Content-Type", "text/plain")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("internal-ok"))
+		case r.URL.Path == "/authserver/login":
+			if r.Method == http.MethodGet {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`<input type="hidden" id="execution" value="execHeal" />`))
+				return
+			}
+			healed.Store(true)
+			http.SetCookie(w, &http.Cookie{Name: "wengine_vpn_ticket", Value: "freshTicket", Path: "/"})
+			http.Redirect(w, r, "/", http.StatusFound)
+		case r.URL.Path == "/authserver/bfp/info":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+		case r.URL.Path == "/":
+			c, err := r.Cookie("wengine_vpn_ticket")
+			if err != nil || c.Value != "freshTicket" {
+				http.Redirect(w, r, "/users/sign_in", http.StatusFound)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`<html>home</html>`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	InitProxy(srv.URL, "wengine_vpn_ticket=expiredTicket", "")
+	stateMu.Lock()
+	activeCasLoginURL = srv.URL + "/authserver/login"
+	activeUsername = "healUser"
+	activePassword = "healPass"
+	stateMu.Unlock()
+
+	req := httptest.NewRequest(http.MethodGet, "http://10.1.2.3/data", nil)
+	rec := httptest.NewRecorder()
+	processForward(rec, req)
+
+	res := rec.Result()
+	defer res.Body.Close()
+	body, _ := io.ReadAll(res.Body)
+	if !healed.Load() {
+		t.Fatalf("expected GET request to trigger silent reconnect")
+	}
+	if res.StatusCode != http.StatusOK || string(body) != "internal-ok" {
+		t.Fatalf("expected 200 internal-ok after self-heal, got %d %q", res.StatusCode, string(body))
+	}
+}
+
+func TestReconnectSessionDeduplicatesConcurrentCalls(t *testing.T) {
+	defer ResetSession()
+
+	var casPostCount atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/authserver/login":
+			if r.Method == http.MethodGet {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`<input type="hidden" id="execution" value="execDedup" />`))
+				return
+			}
+			casPostCount.Add(1)
+			http.SetCookie(w, &http.Cookie{Name: "wengine_vpn_ticket", Value: "dedupTicket", Path: "/"})
+			http.Redirect(w, r, "/", http.StatusFound)
+		case "/authserver/bfp/info":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+		case "/":
+			c, err := r.Cookie("wengine_vpn_ticket")
+			if err != nil || c.Value != "dedupTicket" {
+				http.Redirect(w, r, "/users/sign_in", http.StatusFound)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`<html>ok</html>`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	InitProxy(srv.URL, "wengine_vpn_ticket=stale", "")
+	stateMu.Lock()
+	activeCasLoginURL = srv.URL + "/authserver/login"
+	activeUsername = "dedupUser"
+	activePassword = "dedupPass"
+	stateMu.Unlock()
+
+	const workers = 6
+	var wg sync.WaitGroup
+	results := make(chan bool, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			results <- reconnectSession()
+		}()
+	}
+	wg.Wait()
+	close(results)
+
+	for ok := range results {
+		if !ok {
+			t.Fatalf("expected all concurrent reconnectSession calls to succeed")
+		}
+	}
+	if got := casPostCount.Load(); got != 1 {
+		t.Fatalf("expected CAS login POST to run exactly once across concurrent reconnects, got %d", got)
+	}
+}
+
+func TestProcessForwardBinaryStreamsAndForwardsAppSetCookie(t *testing.T) {
+	defer ResetSession()
+
+	binaryPayload := []byte{0x00, 0xFF, 0x10, 0x20, 'h', 't', 't', 'p', 's', ':', '/', '/'}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.SetCookie(w, &http.Cookie{Name: "wengine_vpn_ticket", Value: "newGwTicket", Path: "/", Secure: true})
+		http.SetCookie(w, &http.Cookie{Name: "JSESSIONID", Value: "appSession123", Path: "/", Secure: true})
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Length", "12")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(binaryPayload)
+	}))
+	defer srv.Close()
+
+	InitProxy(srv.URL, "wengine_vpn_ticket=initTicket", "")
+
+	req := httptest.NewRequest(http.MethodGet, "http://10.1.2.3/file.bin", nil)
+	rec := httptest.NewRecorder()
+	processForward(rec, req)
+
+	res := rec.Result()
+	defer res.Body.Close()
+	gotBody, _ := io.ReadAll(res.Body)
+	if string(gotBody) != string(binaryPayload) {
+		t.Fatalf("expected exact binary payload without text rewriting, got status=%d len=%d", res.StatusCode, len(gotBody))
+	}
+
+	setCookies := res.Header.Values("Set-Cookie")
+	foundAppCookie := false
+	for _, sc := range setCookies {
+		if strings.Contains(sc, "wengine_vpn_ticket") {
+			t.Fatalf("gateway cookie should not be forwarded to client: %s", sc)
+		}
+		if strings.Contains(sc, "JSESSIONID=appSession123") {
+			foundAppCookie = true
+			if strings.Contains(strings.ToLower(sc), "secure") {
+				t.Fatalf("expected Secure attribute stripped for HTTP proxy: %s", sc)
+			}
+		}
+	}
+	if !foundAppCookie {
+		t.Fatalf("expected inner app Set-Cookie JSESSIONID to be forwarded, got %v", setCookies)
+	}
+	if strings.Contains(GetCookie(), "JSESSIONID") {
+		t.Fatalf("inner app cookie should not pollute global webvpnCookie: %s", GetCookie())
+	}
+}
+
+func TestLocalSecureCryptoInvalidInput(t *testing.T) {
+	key := []byte("mysecretkey12345")
+	if _, err := LocalSecureDecrypt("not-valid-base64!!!", key); err == nil {
+		t.Fatalf("expected base64 error")
+	}
+	if _, err := LocalSecureDecrypt("YWJjZA==", key); err == nil {
+		t.Fatalf("expected short/non-block-aligned ciphertext error")
+	}
+	if _, err := PKCS7UnPadding([]byte{1, 2, 3, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 99}); err == nil {
+		t.Fatalf("expected invalid padding length error")
+	}
+	if _, err := PKCS7UnPadding([]byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 9, 2}); err == nil {
+		t.Fatalf("expected inconsistent padding byte error")
+	}
+}
+
 
 

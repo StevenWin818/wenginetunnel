@@ -26,3 +26,18 @@
 # 保留 Go 核心 AAR 库的所有类和内部成员，防止混淆导致 JNI 找不到方法 (UnsatisfiedLinkError)
 -keep class webvpncore.** { *; }
 -keep interface webvpncore.** { *; }
+
+# 保留泛型签名与注解，防止 R8 混淆破坏 Gson 序列化/反序列化
+-keepattributes Signature
+-keepattributes *Annotation*
+-keep class com.google.gson.reflect.TypeToken { *; }
+-keep class * extends com.google.gson.reflect.TypeToken
+-keepclassmembers enum io.github.stevenwin818.wenginetunnel.ProxyMode {
+    public static **[] values();
+    public static ** valueOf(java.lang.String);
+}
+
+# 保留 Gson 序列化模型与枚举，防止 Release R8 混淆破坏配置与账号持久化
+-keep class io.github.stevenwin818.wenginetunnel.ProxyConfig { *; }
+-keep class io.github.stevenwin818.wenginetunnel.ProxyMode { *; }
+-keep class io.github.stevenwin818.wenginetunnel.SavedAccount { *; }

@@ -2,6 +2,7 @@ package webvpncore
 
 import (
 	"bytes"
+	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"encoding/hex"
@@ -56,6 +57,12 @@ var (
 	// 会话保活与持久化文件路径
 	cookieFilePath string        // 持久化保存最新 webvpnCookie 的物理文件路径
 	heartbeatStop  chan struct{} // 用于停止后台心跳协程的信号通道
+
+	// 并发重连去重保护（防惊群）
+	reconnectMu      sync.Mutex
+	reconnectRunning bool
+	reconnectDone    chan struct{}
+	reconnectSuccess bool
 )
 
 // SetSessionCallback 注册/清除 Go 到 Android 的状态回调接口。
@@ -147,18 +154,18 @@ func InitProxy(base, cookie, ua string) {
 		userAgent = defaultUserAgent
 	}
 
-	// 创建带有自定义传输配置的优化版 HTTP 客户端（固定优先 IPv4 拨号避免双栈切换触发 logoutByIpChange）
+	// 创建带有自定义传输配置的优化版 HTTP 客户端（固定优先 IPv4 拨号，仅限制响应头超时以支持大文件流式传输）
 	httpClient = &http.Client{
 		Transport: &http.Transport{
-			DialContext:         dialConsistent,
-			MaxIdleConns:        100,
-			IdleConnTimeout:     90 * time.Second,
-			TLSHandshakeTimeout: 10 * time.Second,
+			DialContext:           dialConsistent,
+			MaxIdleConns:          100,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ResponseHeaderTimeout: 20 * time.Second,
 		},
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			return http.ErrUseLastResponse // 保持响应状态不变，不进行自动重定向
 		},
-		Timeout: 20 * time.Second,
 	}
 }
 
@@ -396,7 +403,9 @@ func checkAndMaintainSession() {
 
 	// 主动探测目标 URL 直接指向网关根地址，相当于触发全站刷新
 	checkURL := base + "/"
-	req, err := http.NewRequest("GET", checkURL, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, "GET", checkURL, nil)
 	if err != nil {
 		return
 	}
@@ -512,9 +521,33 @@ func handleConnectTunnel(w http.ResponseWriter, r *http.Request) {
 	<-errChan
 }
 
-// reconnectSession 执行静默后台会话重连自愈。
-// 返回重连是否成功。
+// reconnectSession 执行静默后台会话重连自愈（并发去重，同时间只执行一次实际重连）。
 func reconnectSession() bool {
+	reconnectMu.Lock()
+	if reconnectRunning {
+		ch := reconnectDone
+		reconnectMu.Unlock()
+		<-ch
+		reconnectMu.Lock()
+		ok := reconnectSuccess
+		reconnectMu.Unlock()
+		return ok
+	}
+	reconnectRunning = true
+	reconnectDone = make(chan struct{})
+	reconnectMu.Unlock()
+
+	ok := doReconnectSession()
+
+	reconnectMu.Lock()
+	reconnectSuccess = ok
+	close(reconnectDone)
+	reconnectRunning = false
+	reconnectMu.Unlock()
+	return ok
+}
+
+func doReconnectSession() bool {
 	stateMu.RLock()
 	base := webvpnBase
 	cookie := webvpnCookie
@@ -626,6 +659,11 @@ func processForward(w http.ResponseWriter, r *http.Request) {
 	client := httpClient
 	stateMu.RUnlock()
 
+	if client == nil || base == "" {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+
 	actualPath := r.URL.Path
 	if r.URL.RawQuery != "" {
 		actualPath += "?" + r.URL.RawQuery
@@ -648,23 +686,31 @@ func processForward(w http.ResponseWriter, r *http.Request) {
 
 	fmt.Printf("[Forward] %s:%s%s -> %s\n", internalIP, internalPort, actualPath, targetURL)
 
-	// 缓存请求 Body 以便在失效重试时可以重复读取（最大限制 200MB 防止 OOM）
+	// 缓存请求 Body 以便在失效重试时可以重复读取（最大限制 200MB，请求转发完成后立即置空释放）
 	var reqBodyBytes []byte
 	var bodyReader io.Reader = r.Body
-	if r.Body != nil {
+	canRetryBody := false
+	if r.Body == nil || r.Body == http.NoBody {
+		canRetryBody = true
+	} else {
 		contentLength := r.ContentLength
 		maxCacheSize := int64(200 * 1024 * 1024) // 200MB
 		if contentLength >= 0 && contentLength <= maxCacheSize {
-			reqBodyBytes, _ = io.ReadAll(r.Body)
+			var readErr error
+			reqBodyBytes, readErr = io.ReadAll(r.Body)
+			if readErr == nil {
+				canRetryBody = true
+			}
 			bodyReader = bytes.NewReader(reqBodyBytes)
 		} else if contentLength > maxCacheSize {
 			bodyReader = r.Body
 		} else {
 			// Chunked 编码或未知长度，最多读取 200MB + 1 字节以探测大小
 			limitReader := io.LimitReader(r.Body, maxCacheSize+1)
-			tempBytes, _ := io.ReadAll(limitReader)
-			if int64(len(tempBytes)) <= maxCacheSize {
+			tempBytes, readErr := io.ReadAll(limitReader)
+			if readErr == nil && int64(len(tempBytes)) <= maxCacheSize {
 				reqBodyBytes = tempBytes
+				canRetryBody = true
 				bodyReader = bytes.NewReader(reqBodyBytes)
 			} else {
 				bodyReader = io.MultiReader(bytes.NewReader(tempBytes), r.Body)
@@ -679,7 +725,7 @@ func processForward(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	fmt.Printf("[Debug Forward Req] Cookie passed: %s\n", req.Header.Get("Cookie"))
+	fmt.Printf("[Debug Forward Req] Cookie keys count: %d\n", len(parseCookieMap(req.Header.Get("Cookie"))))
 
 	// 执行转发请求
 	resp, err := client.Do(req)
@@ -688,35 +734,39 @@ func processForward(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadGateway)
 		return
 	}
-	defer resp.Body.Close()
 
 	// 核心拦截：检测当前会话是否在运行时失效，并在后台触发静默自愈重连
-	if isSessionExpiredRedirect(resp) {
-		// 仅在无 Body 或 Body 成功缓存在内存中时进行自愈重试，防止破坏大文件流式上传
-		if r.Body == nil || len(reqBodyBytes) > 0 {
-			fmt.Println("[processForward] ⚠️ 检测到运行时会话失效，启动后台自愈重连...")
-			if reconnectSession() {
-				stateMu.RLock()
-				newCookie := webvpnCookie
-				stateMu.RUnlock()
+	if isSessionExpiredRedirect(resp) && canRetryBody {
+		fmt.Println("[processForward] ⚠️ 检测到运行时会话失效，启动后台自愈重连...")
+		if reconnectSession() {
+			stateMu.RLock()
+			newCookie := webvpnCookie
+			stateMu.RUnlock()
 
-				if retryReq, err := buildForwardRequest(r, targetURL, base, newCookie, ua, bytes.NewReader(reqBodyBytes)); err == nil {
-					fmt.Println("[processForward] 🔄 重新投递自愈重试请求...")
-					if retryResp, err := client.Do(retryReq); err == nil {
-						// 核心：在覆写前，必须关闭原始已弃用的旧响应 Body，防止连接泄露！
-						resp.Body.Close()
-						resp = retryResp
-					} else {
-						fmt.Printf("[!] 重试请求失败: %v\n", err)
-					}
+			var retryBody io.Reader = http.NoBody
+			if len(reqBodyBytes) > 0 {
+				retryBody = bytes.NewReader(reqBodyBytes)
+			}
+			if retryReq, err := buildForwardRequest(r, targetURL, base, newCookie, ua, retryBody); err == nil {
+				fmt.Println("[processForward] 🔄 重新投递自愈重试请求...")
+				if retryResp, err := client.Do(retryReq); err == nil {
+					drainAndClose(resp.Body, 64*1024)
+					resp = retryResp
+				} else {
+					fmt.Printf("[!] 重试请求失败: %v\n", err)
 				}
 			}
+		} else {
+			notifySessionExpired("WebVPN 会话已过期且自动重连失败，请重新登录")
 		}
 	}
+	// 及时释放 200MB 以内的请求体缓存引用
+	reqBodyBytes = nil
+	defer resp.Body.Close()
 
-	fmt.Printf("[Debug Forward Resp] Status: %d, Set-Cookie: %v\n", resp.StatusCode, resp.Header["Set-Cookie"])
+	fmt.Printf("[Debug Forward Resp] Status: %d, Set-Cookie count: %d\n", resp.StatusCode, len(resp.Header["Set-Cookie"]))
 
-	// 自动轮转合并最新的 Cookie Ticket
+	// 自动轮转合并最新的网关 Cookie Ticket
 	if !isSessionExpiredRedirect(resp) {
 		rotateCookies(resp.Cookies())
 	}
@@ -740,13 +790,40 @@ func processForward(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
+		// 仅放行被代理内网业务站点的 Set-Cookie（剥离 Secure 以适配本地 HTTP 代理），网关自身 Cookie 由 Go 托管
+		if lowerK == "set-cookie" {
+			for _, v := range vv {
+				cookieName := strings.SplitN(strings.TrimSpace(v), "=", 2)[0]
+				if cookieName != "" && !isGatewayCookieName(cookieName) {
+					w.Header().Add(k, stripSecureCookieAttr(v))
+				}
+			}
+			continue
+		}
+
 		// 强行阻断 HSTS 以及 CSP 响应头，阻止现代浏览器缓存并自动升级至 HTTPS 协议
-		if lowerK != "content-length" && lowerK != "transfer-encoding" && lowerK != "content-encoding" && lowerK != "set-cookie" &&
+		if lowerK != "content-length" && lowerK != "transfer-encoding" && lowerK != "content-encoding" &&
 			lowerK != "strict-transport-security" && lowerK != "content-security-policy" && lowerK != "x-webkit-csp" {
 			for _, v := range vv {
 				w.Header().Add(k, v)
 			}
 		}
+	}
+
+	// 非文本/脚本/JSON 响应直接流式透传，避免大文件/媒体整包读入内存
+	contentType := resp.Header.Get("Content-Type")
+	lowerContentType := strings.ToLower(contentType)
+	isTextResponse := strings.Contains(lowerContentType, "text/") ||
+		strings.Contains(lowerContentType, "javascript") ||
+		strings.Contains(lowerContentType, "json")
+
+	if !isTextResponse {
+		if cl := resp.Header.Get("Content-Length"); cl != "" {
+			w.Header().Set("Content-Length", cl)
+		}
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, resp.Body)
+		return
 	}
 
 	bodyBytes, err := io.ReadAll(resp.Body)
@@ -756,27 +833,44 @@ func processForward(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 对文本类的响应体进行 HTTPS 降级替换
-	contentType := resp.Header.Get("Content-Type")
-	lowerContentType := strings.ToLower(contentType)
-	if strings.Contains(lowerContentType, "text/") || strings.Contains(lowerContentType, "javascript") || strings.Contains(lowerContentType, "json") {
-		bodyStr := string(bodyBytes)
-		httpBase := "http://" + baseHost
-
-		// 替换常规 URL 与 JSON 转义 URL
-		bodyStr = strings.ReplaceAll(bodyStr, base, httpBase)
-		bodyStr = strings.ReplaceAll(bodyStr, strings.ReplaceAll(base, "/", "\\/"), strings.ReplaceAll(httpBase, "/", "\\/"))
-		// 兼容可能硬编码的 CAS 登录 HTTPS 地址
-		bodyStr = strings.ReplaceAll(bodyStr, "https://cas.guet.edu.cn", "http://cas.guet.edu.cn")
-
-		bodyBytes = []byte(bodyStr)
-	}
+	bodyStr := string(bodyBytes)
+	httpBase := "http://" + baseHost
+	bodyStr = strings.ReplaceAll(bodyStr, base, httpBase)
+	bodyStr = strings.ReplaceAll(bodyStr, strings.ReplaceAll(base, "/", "\\/"), strings.ReplaceAll(httpBase, "/", "\\/"))
+	bodyStr = strings.ReplaceAll(bodyStr, "https://cas.guet.edu.cn", "http://cas.guet.edu.cn")
+	bodyBytes = []byte(bodyStr)
 
 	w.Header().Set("Content-Length", fmt.Sprintf("%d", len(bodyBytes)))
 	w.WriteHeader(resp.StatusCode)
 	_, _ = w.Write(bodyBytes)
 }
 
-// 解析并合并响应中的 Set-Cookie 票据
+func isGatewayCookieName(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if strings.HasPrefix(lower, "wengine_vpn_ticket") {
+		return true
+	}
+	switch lower {
+	case "route", "refresh", "show_vpn", "heartbeat", "show_faq":
+		return true
+	default:
+		return false
+	}
+}
+
+func stripSecureCookieAttr(setCookieVal string) string {
+	parts := strings.Split(setCookieVal, ";")
+	kept := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if strings.EqualFold(strings.TrimSpace(p), "secure") {
+			continue
+		}
+		kept = append(kept, p)
+	}
+	return strings.Join(kept, ";")
+}
+
+// 解析并合并响应中的网关 Set-Cookie 票据
 func rotateCookies(cookies []*http.Cookie) {
 	if len(cookies) == 0 {
 		return
@@ -786,7 +880,7 @@ func rotateCookies(cookies []*http.Cookie) {
 	cookieMap := parseCookieMap(webvpnCookie)
 	changed := false
 	for _, c := range cookies {
-		if c.Name == "" {
+		if c.Name == "" || !isGatewayCookieName(c.Name) {
 			continue
 		}
 		if val, exists := cookieMap[c.Name]; !exists || val != c.Value {

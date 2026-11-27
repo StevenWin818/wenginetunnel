@@ -40,8 +40,13 @@ func PKCS7UnPadding(origData []byte) ([]byte, error) {
 		return nil, errors.New("解密原始数据为空")
 	}
 	unPadding := int(origData[length-1])
-	if unPadding > length {
+	if unPadding == 0 || unPadding > length || unPadding > aes.BlockSize {
 		return nil, errors.New("去除填充长度校验失败")
+	}
+	for i := length - unPadding; i < length; i++ {
+		if origData[i] != byte(unPadding) {
+			return nil, errors.New("去除填充字节校验失败")
+		}
 	}
 	return origData[:(length - unPadding)], nil
 }
@@ -106,8 +111,8 @@ func LocalSecureDecrypt(cryptoText string, key []byte) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if len(ciphertext) < aes.BlockSize {
-		return "", errors.New("密文数据过短")
+	if len(ciphertext) < aes.BlockSize*2 || len(ciphertext)%aes.BlockSize != 0 {
+		return "", errors.New("密文数据长度不合法")
 	}
 
 	// 提取头部 16 字节作为 IV
@@ -128,11 +133,10 @@ func LocalSecureDecrypt(cryptoText string, key []byte) (string, error) {
 		return "", err
 	}
 
-	// 首块（16 字节）彻底损坏，后面剩下 48 字节明文盐和密码。直接从 48 字节之后切片即可安全读出
-	if len(unpadded) < 48 {
+	if len(unpadded) < 64 {
 		return "", errors.New("解密数据长度损坏")
 	}
-	return string(unpadded[48:]), nil
+	return string(unpadded[64:]), nil
 }
 
 // 针对 WebVPN 目标 IP/域名进行 AES-CFB 加密并转为 16 进制
