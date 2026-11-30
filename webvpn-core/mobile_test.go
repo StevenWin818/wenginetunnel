@@ -1758,5 +1758,148 @@ func TestProcessForwardLargeUploadExpiredTriggersBackgroundSelfHeal(t *testing.T
 	t.Fatalf("expected GetCookie to refresh to bigUploadFreshTicket, got %q", GetCookie())
 }
 
+func TestDialConsistentIPv4FirstTransientDNSRetryAndErrorPreservation(t *testing.T) {
+	origLookup := lookupIPAddrFunc
+	origDial := dialRawContextFunc
+	origDelay := dnsRetryBaseDelay
+	dnsRetryBaseDelay = 10 * time.Millisecond
+	defer func() {
+		lookupIPAddrFunc = origLookup
+		dialRawContextFunc = origDial
+		dnsRetryBaseDelay = origDelay
+	}()
+
+	t.Run("dual_stack_prefers_ipv4_without_touching_ipv6", func(t *testing.T) {
+		var dialed []string
+		lookupIPAddrFunc = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+			return []net.IPAddr{
+				{IP: net.ParseIP("2001:250:3402:1::75")},
+				{IP: net.ParseIP("202.103.243.105")},
+				{IP: net.ParseIP("202.103.243.105")},
+			}, nil
+		}
+		dialRawContextFunc = func(ctx context.Context, network, addr string, timeout time.Duration) (net.Conn, error) {
+			dialed = append(dialed, network+"|"+addr)
+			c1, c2 := net.Pipe()
+			_ = c2.Close()
+			return c1, nil
+		}
+
+		conn, err := dialConsistent(context.Background(), "tcp", "v.guet.edu.cn:443")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		_ = conn.Close()
+
+		if len(dialed) != 1 || dialed[0] != "tcp4|202.103.243.105:443" {
+			t.Fatalf("expected single tcp4 dial first, got %v", dialed)
+		}
+	})
+
+	t.Run("transient_dns_failure_retries_and_succeeds", func(t *testing.T) {
+		var attempts atomic.Int32
+		lookupIPAddrFunc = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+			if attempts.Add(1) == 1 {
+				return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+			}
+			return []net.IPAddr{{IP: net.ParseIP("202.103.243.105")}}, nil
+		}
+		dialRawContextFunc = func(ctx context.Context, network, addr string, timeout time.Duration) (net.Conn, error) {
+			c1, c2 := net.Pipe()
+			_ = c2.Close()
+			return c1, nil
+		}
+
+		conn, err := dialConsistent(context.Background(), "tcp", "v.guet.edu.cn:443")
+		if err != nil {
+			t.Fatalf("expected transient DNS retry to succeed, got %v", err)
+		}
+		_ = conn.Close()
+		if attempts.Load() != 2 {
+			t.Fatalf("expected 2 DNS lookup attempts, got %d", attempts.Load())
+		}
+	})
+
+	t.Run("ipv4_only_failure_preserves_tcp4_error_without_tcp6_masking", func(t *testing.T) {
+		var dialed []string
+		lookupIPAddrFunc = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+			return []net.IPAddr{{IP: net.ParseIP("202.103.243.105")}}, nil
+		}
+		dialRawContextFunc = func(ctx context.Context, network, addr string, timeout time.Duration) (net.Conn, error) {
+			dialed = append(dialed, network+"|"+addr)
+			return nil, errors.New("tcp4 i/o timeout")
+		}
+
+		_, err := dialConsistent(context.Background(), "tcp", "v.guet.edu.cn:443")
+		if err == nil || !strings.Contains(err.Error(), "tcp4 i/o timeout") {
+			t.Fatalf("expected original tcp4 error, got %v", err)
+		}
+		if strings.Contains(err.Error(), "tcp6") || len(dialed) != 1 {
+			t.Fatalf("expected no tcp6 dial when no v6 addr resolved, dialed=%v err=%v", dialed, err)
+		}
+	})
+
+	t.Run("dual_stack_v4_fail_falls_back_to_v6_and_preserves_both_errors", func(t *testing.T) {
+		var dialed []string
+		lookupIPAddrFunc = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+			return []net.IPAddr{
+				{IP: net.ParseIP("202.103.243.105")},
+				{IP: net.ParseIP("2001:250:3402:1::75")},
+			}, nil
+		}
+		dialRawContextFunc = func(ctx context.Context, network, addr string, timeout time.Duration) (net.Conn, error) {
+			dialed = append(dialed, network+"|"+addr)
+			if network == "tcp4" {
+				return nil, errors.New("v4 refused")
+			}
+			c1, c2 := net.Pipe()
+			_ = c2.Close()
+			return c1, nil
+		}
+
+		conn, err := dialConsistent(context.Background(), "tcp", "v.guet.edu.cn:443")
+		if err != nil {
+			t.Fatalf("expected fallback to tcp6 to succeed, got %v", err)
+		}
+		_ = conn.Close()
+		if len(dialed) != 2 || dialed[1] != "tcp6|[2001:250:3402:1::75]:443" {
+			t.Fatalf("expected v4 then v6 dial, got %v", dialed)
+		}
+
+		dialRawContextFunc = func(ctx context.Context, network, addr string, timeout time.Duration) (net.Conn, error) {
+			if network == "tcp4" {
+				return nil, errors.New("v4 timeout")
+			}
+			return nil, errors.New("v6 unreachable")
+		}
+		_, err = dialConsistent(context.Background(), "tcp", "v.guet.edu.cn:443")
+		if err == nil || !strings.Contains(err.Error(), "v4 timeout") || !strings.Contains(err.Error(), "v6 unreachable") {
+			t.Fatalf("expected combined tcp4/tcp6 error, got %v", err)
+		}
+	})
+
+	t.Run("context_cancel_aborts_dns_retry_promptly", func(t *testing.T) {
+		dnsRetryBaseDelay = 2 * time.Second
+		defer func() { dnsRetryBaseDelay = 10 * time.Millisecond }()
+
+		lookupIPAddrFunc = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+			return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+		defer cancel()
+
+		start := time.Now()
+		_, err := dialConsistent(ctx, "tcp", "v.guet.edu.cn:443")
+		elapsed := time.Since(start)
+		if err == nil {
+			t.Fatalf("expected context cancel error")
+		}
+		if elapsed > 1*time.Second {
+			t.Fatalf("expected DNS retry to abort promptly on cancel, took %v", elapsed)
+		}
+	})
+}
+
 
 

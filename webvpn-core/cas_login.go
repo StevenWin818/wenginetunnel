@@ -93,30 +93,149 @@ func drainAndClose(rc io.ReadCloser, limit int64) {
 	_ = rc.Close()
 }
 
+// 可测的网络解析与拨号钩子（生产使用标准库默认实现，单元测试可临时替换）
+var (
+	lookupIPAddrFunc = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+		return net.DefaultResolver.LookupIPAddr(ctx, host)
+	}
+	dialRawContextFunc = func(ctx context.Context, network, addr string, timeout time.Duration) (net.Conn, error) {
+		d := net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second}
+		return d.DialContext(ctx, network, addr)
+	}
+	dnsRetryBaseDelay = 250 * time.Millisecond
+)
+
+func lookupIPAddrsWithRetry(ctx context.Context, host string) ([]net.IPAddr, error) {
+	const maxAttempts = 3
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if ctx.Err() != nil {
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			return nil, ctx.Err()
+		}
+		if attempt > 0 {
+			backoff := dnsRetryBaseDelay * time.Duration(attempt)
+			timer := time.NewTimer(backoff)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				if lastErr != nil {
+					return nil, lastErr
+				}
+				return nil, ctx.Err()
+			}
+		}
+
+		lookupCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		addrs, err := lookupIPAddrFunc(lookupCtx, host)
+		cancel()
+		if err == nil {
+			return addrs, nil
+		}
+		lastErr = err
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+	}
+	return nil, lastErr
+}
+
+func dialIPAddrs(ctx context.Context, network string, addrs []net.IPAddr, port string, timeout time.Duration) (net.Conn, error) {
+	var lastErr error
+	for _, ipAddr := range addrs {
+		if ctx.Err() != nil {
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			return nil, ctx.Err()
+		}
+		target := net.JoinHostPort(ipAddr.String(), port)
+		conn, err := dialRawContextFunc(ctx, network, target, timeout)
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
+}
+
 // dialConsistent 统一按固定协议族建立 TCP 连接。
-// 对于双栈域名优先使用 IPv4（仅在 IPv4 不可达时回退 IPv6），避免 Happy Eyeballs 竞速导致客户端 IP 在请求间切换，
-// 从而触发 WebVPN 网关的 logoutByIpChange 风控。
+// 对于双栈域名优先使用 IPv4（仅在存在真实 IPv6 记录且 IPv4 不可达时回退 IPv6），避免 Happy Eyeballs 竞速导致客户端 IP 在请求间切换，
+// 从而触发 WebVPN 网关的 logoutByIpChange 风控；同时对 Android 偶发短暂 DNS 失败做重试并保留真实 IPv4 错误。
 func dialConsistent(ctx context.Context, network, addr string) (net.Conn, error) {
-	host, _, err := net.SplitHostPort(addr)
+	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
-		host = addr
+		return dialRawContextFunc(ctx, network, addr, 10*time.Second)
 	}
 	if ip := net.ParseIP(host); ip != nil {
-		d := net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
 		if ip.To4() == nil {
-			return d.DialContext(ctx, "tcp6", addr)
+			return dialRawContextFunc(ctx, "tcp6", addr, 10*time.Second)
 		}
-		return d.DialContext(ctx, "tcp4", addr)
+		return dialRawContextFunc(ctx, "tcp4", addr, 10*time.Second)
 	}
 
-	d4 := net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
-	conn, err := d4.DialContext(ctx, "tcp4", addr)
-	if err == nil {
-		return conn, nil
+	addrs, err := lookupIPAddrsWithRetry(ctx, host)
+	if err != nil {
+		return nil, err
 	}
 
-	d6 := net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
-	return d6.DialContext(ctx, "tcp6", addr)
+	allowV4 := network != "tcp6"
+	allowV6 := network != "tcp4"
+	var v4Addrs, v6Addrs []net.IPAddr
+	seen := make(map[string]struct{}, len(addrs))
+	for _, a := range addrs {
+		if a.IP == nil {
+			continue
+		}
+		key := a.String()
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		if a.IP.To4() != nil {
+			if allowV4 {
+				v4Addrs = append(v4Addrs, a)
+			}
+		} else if allowV6 {
+			v6Addrs = append(v6Addrs, a)
+		}
+	}
+
+	if len(v4Addrs) == 0 && len(v6Addrs) == 0 {
+		return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+	}
+
+	var err4, err6 error
+	if len(v4Addrs) > 0 {
+		v4Timeout := 8 * time.Second
+		if len(v6Addrs) > 0 {
+			v4Timeout = 5 * time.Second
+		}
+		conn, err := dialIPAddrs(ctx, "tcp4", v4Addrs, port, v4Timeout)
+		if err == nil {
+			return conn, nil
+		}
+		err4 = err
+	}
+
+	if len(v6Addrs) > 0 && ctx.Err() == nil {
+		conn, err := dialIPAddrs(ctx, "tcp6", v6Addrs, port, 8*time.Second)
+		if err == nil {
+			return conn, nil
+		}
+		err6 = err
+	}
+
+	if err4 != nil && err6 != nil {
+		return nil, fmt.Errorf("dial %s: tcp4=%v; tcp6=%w", addr, err4, err6)
+	}
+	if err4 != nil {
+		return nil, err4
+	}
+	return nil, err6
 }
 
 // 创建一个 HTTPTransport，模拟 Chrome 的 TLS 指纹并锁定连接协议族
