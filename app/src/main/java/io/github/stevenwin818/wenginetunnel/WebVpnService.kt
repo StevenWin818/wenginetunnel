@@ -59,7 +59,7 @@ class WebVpnService : VpnService() {
 
         val stopPendingIntent = createStopPendingIntent()
         if (isRunning.get()) {
-            val statusText = if (VpnStateManager.isConnected()) "WebVPN 已连接" else "WebVPN 正在连接..."
+            val statusText = if (VpnStateManager.isConnected()) "WRDTun 已连接" else "WRDTun 正在连接..."
             enterForeground(statusText, stopPendingIntent)
             Log.w("WebVpnService", "onStartCommand ignored because service is already running")
             return START_NOT_STICKY
@@ -68,7 +68,7 @@ class WebVpnService : VpnService() {
         val config = IntentCompat.getParcelableExtra(intent, "config", ProxyConfig::class.java) ?: ProxyConfig()
         val cookie = intent.getStringExtra("cookie") ?: ""
         val username = intent.getStringExtra("username") ?: ""
-        enterForeground("WebVPN 正在连接...", stopPendingIntent)
+        enterForeground("WRDTun 正在连接...", stopPendingIntent)
 
         startVpn(config, cookie, username)
         return START_NOT_STICKY
@@ -155,7 +155,7 @@ class WebVpnService : VpnService() {
                 // 3. 配置并建立系统 VPN 隧道（保留系统底层默认 DNS，避免强行覆盖 8.8.8.8 破坏国内/校园网解析）
                 VpnStateManager.connectionMsg.value = "正在配置系统 VPN 隧道..."
                 val builder = Builder()
-                    .setSession("WRD-Pass")
+                    .setSession("WRDTun")
                     .setMtu(1500)
                     .addAddress("172.19.0.1", 24)
 

@@ -22,6 +22,8 @@
 
 # 解决 Tink 库在 R8/混淆时缺失 javax.annotation 相关的编译警告
 -dontwarn javax.annotation.**
+# 移除传统 Material 依赖后，抑制 Tink 库引用的编译期 ErrorProne 注解在 R8 中的缺失告警
+-dontwarn com.google.errorprone.annotations.**
 
 # 保留 Go 核心 AAR 库的所有类和内部成员，防止混淆导致 JNI 找不到方法 (UnsatisfiedLinkError)
 -keep class webvpncore.** { *; }

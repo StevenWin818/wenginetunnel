@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<lint>
+    <!-- Ignore unescaped Windows drive colons in developer-local gitignored local.properties -->
+    <issue id="PropertyEscape">
+        <ignore regexp=".*local\.properties$" />
+    </issue>
+</lint>

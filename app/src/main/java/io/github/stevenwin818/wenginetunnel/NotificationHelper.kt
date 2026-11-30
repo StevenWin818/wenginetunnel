@@ -6,7 +6,6 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
-import android.os.Build
 import androidx.core.app.NotificationCompat
 
 class NotificationHelper(private val context: Context) {
@@ -20,17 +19,15 @@ class NotificationHelper(private val context: Context) {
     }
 
     private fun createNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
-                CHANNEL_ID,
-                "WebVPN Service",
-                NotificationManager.IMPORTANCE_LOW
-            ).apply {
-                description = "Running WebVPN Proxy"
-            }
-            val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            manager.createNotificationChannel(channel)
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            "WRDTun 服务",
+            NotificationManager.IMPORTANCE_LOW
+        ).apply {
+            description = "显示 WRDTun 隧道连接状态与实时网速"
         }
+        val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        manager.createNotificationChannel(channel)
     }
 
     fun createNotification(status: String, stopPendingIntent: PendingIntent? = null): Notification {
@@ -45,15 +42,15 @@ class NotificationHelper(private val context: Context) {
         )
 
         val builder = NotificationCompat.Builder(context, CHANNEL_ID)
-            .setContentTitle("WRD-Pass")
+            .setContentTitle(context.getString(R.string.app_name))
             .setContentText(status)
-            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setSmallIcon(R.drawable.ic_stat_wrdtun)
             .setContentIntent(contentPendingIntent)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
 
         if (stopPendingIntent != null) {
-            builder.addAction(android.R.drawable.ic_menu_close_clear_cancel, "断开连接", stopPendingIntent)
+            builder.addAction(0, "断开连接", stopPendingIntent)
         }
 
         return builder.build()
