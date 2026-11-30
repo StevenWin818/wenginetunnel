@@ -1,12 +1,16 @@
 package io.github.stevenwin818.wenginetunnel
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.hardware.biometrics.BiometricManager
 import android.hardware.biometrics.BiometricPrompt
 import android.net.VpnService
+import android.os.Build
 import android.os.Bundle
 import android.os.CancellationSignal
 import android.widget.Toast
+import androidx.core.content.ContextCompat
 import androidx.activity.ComponentActivity
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.compose.setContent
@@ -60,6 +64,8 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
@@ -180,6 +186,9 @@ class MainActivity : ComponentActivity() {
                 var showMfaDialog by remember { mutableStateOf(false) }
                 var mfaExecution by remember { mutableStateOf("") }
                 var pendingVpnStart by remember { mutableStateOf<Pair<String, String>?>(null) }
+                var connectJob by remember { mutableStateOf<Job?>(null) }
+                var pendingNotificationConnect by remember { mutableStateOf<Pair<String, String>?>(null) }
+                var notificationPermissionRequested by remember { mutableStateOf(false) }
 
                 val refreshAccountsAndLock = {
                     savedAccounts = securityManager.getSavedAccounts()
@@ -226,6 +235,65 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
+                val onAuthSuccess: (String, String) -> Unit = { cookie, username ->
+                    if (VpnStateManager.vpnState.value == VpnStateManager.VpnState.CONNECTING) {
+                        refreshAccountsAndLock()
+                        launchVpn(cookie, username)
+                    }
+                }
+
+                val beginLoginAndConnect: (String, String) -> Unit = { user, pass ->
+                    if (VpnStateManager.vpnState.value == VpnStateManager.VpnState.DISCONNECTED) {
+                        connectJob?.cancel()
+                        VpnStateManager.setConnecting("正在准备登录...")
+                        connectJob = lifecycleScope.launch {
+                            try {
+                                val casUrl = config.casLoginUrl
+                                when (val result = loginManager.login(config.webvpnBaseUrl, casUrl, user, pass, config.userAgent)) {
+                                    is LoginResult.Success -> {
+                                        if (isActive) {
+                                            onAuthSuccess(result.cookie, result.username)
+                                        }
+                                    }
+                                    is LoginResult.MfaRequired -> {
+                                        if (isActive && VpnStateManager.vpnState.value == VpnStateManager.VpnState.CONNECTING) {
+                                            mfaExecution = result.execution
+                                            showMfaDialog = true
+                                        }
+                                    }
+                                    is LoginResult.Error -> {
+                                        if (isActive) {
+                                            Toast.makeText(this@MainActivity, result.message, Toast.LENGTH_LONG).show()
+                                        }
+                                    }
+                                    is LoginResult.Cancelled -> Unit
+                                }
+                            } finally {
+                                if (connectJob === coroutineContext[Job]) {
+                                    connectJob = null
+                                }
+                            }
+                        }
+                    }
+                }
+
+                val notificationPermissionLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.RequestPermission()
+                ) { granted ->
+                    if (!granted) {
+                        Toast.makeText(
+                            this@MainActivity,
+                            "未授予通知权限，将无法在通知栏显示实时网速与快捷断开按钮",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                    val pending = pendingNotificationConnect
+                    pendingNotificationConnect = null
+                    if (pending != null) {
+                        beginLoginAndConnect(pending.first, pending.second)
+                    }
+                }
+
                 Scaffold(
                     bottomBar = {
                         NavigationBar {
@@ -255,26 +323,49 @@ class MainActivity : ComponentActivity() {
                                 savedAccounts = savedAccounts,
                                 onConfigChange = { config = it; securityManager.saveConfig(it) },
                                 onConnect = { user, pass ->
-                                    if (VpnStateManager.vpnState.value != VpnStateManager.VpnState.DISCONNECTED) {
+                                    if (VpnStateManager.vpnState.value != VpnStateManager.VpnState.DISCONNECTED ||
+                                        pendingNotificationConnect != null
+                                    ) {
                                         return@LoginScreen
                                     }
-                                    VpnStateManager.setConnecting("正在准备登录...")
-                                    lifecycleScope.launch {
-                                        val casUrl = config.casLoginUrl
-                                        when (val result = loginManager.login(config.webvpnBaseUrl, casUrl, user, pass, config.userAgent)) {
-                                            is LoginResult.Success -> {
-                                                refreshAccountsAndLock()
-                                                launchVpn(result.cookie, result.username)
-                                            }
-                                            is LoginResult.MfaRequired -> {
-                                                mfaExecution = result.execution
-                                                showMfaDialog = true
-                                            }
-                                            is LoginResult.Error -> Toast.makeText(this@MainActivity, result.message, Toast.LENGTH_LONG).show()
-                                        }
+                                    val validationError = LoginManager.validateInputs(
+                                        config.webvpnBaseUrl,
+                                        config.casLoginUrl,
+                                        user,
+                                        pass
+                                    )
+                                    if (validationError != null) {
+                                        VpnStateManager.setDisconnected(validationError)
+                                        Toast.makeText(this@MainActivity, validationError, Toast.LENGTH_LONG).show()
+                                        return@LoginScreen
                                     }
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                                        !notificationPermissionRequested &&
+                                        ContextCompat.checkSelfPermission(
+                                            this@MainActivity,
+                                            Manifest.permission.POST_NOTIFICATIONS
+                                        ) != PackageManager.PERMISSION_GRANTED
+                                    ) {
+                                        notificationPermissionRequested = true
+                                        pendingNotificationConnect = user to pass
+                                        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                                        return@LoginScreen
+                                    }
+                                    beginLoginAndConnect(user, pass)
                                 },
                                 onDisconnect = {
+                                    val hadPendingLogin = connectJob != null ||
+                                        showMfaDialog ||
+                                        pendingVpnStart != null ||
+                                        pendingNotificationConnect != null
+                                    connectJob?.cancel()
+                                    connectJob = null
+                                    pendingVpnStart = null
+                                    pendingNotificationConnect = null
+                                    showMfaDialog = false
+                                    if (hadPendingLogin) {
+                                        lifecycleScope.launch { loginManager.cancelMfa() }
+                                    }
                                     val serviceIntent = Intent(this@MainActivity, WebVpnService::class.java).apply {
                                         action = "STOP"
                                     }
@@ -320,8 +411,7 @@ class MainActivity : ComponentActivity() {
                                         is LoginResult.Success -> {
                                             onDone()
                                             showMfaDialog = false
-                                            refreshAccountsAndLock()
-                                            launchVpn(result.cookie, result.username)
+                                            onAuthSuccess(result.cookie, result.username)
                                         }
                                         is LoginResult.Error -> {
                                             onDone()

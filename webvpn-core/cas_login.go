@@ -122,8 +122,12 @@ func dialConsistent(ctx context.Context, network, addr string) (net.Conn, error)
 // 创建一个 HTTPTransport，模拟 Chrome 的 TLS 指纹并锁定连接协议族
 func newFingerprintTransport() http.RoundTripper {
 	tr := &http.Transport{
-		DialContext:       dialConsistent,
-		ForceAttemptHTTP2: true,
+		DialContext:           dialConsistent,
+		MaxIdleConns:          20,
+		MaxIdleConnsPerHost:   10,
+		IdleConnTimeout:       30 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 15 * time.Second,
 	}
 
 	tr.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -138,7 +142,7 @@ func newFingerprintTransport() http.RoundTripper {
 		}
 
 		uTlsConn := utls.UClient(tcpConn, &utls.Config{ServerName: host}, utls.HelloChrome_Auto)
-		
+
 		// 保持 JA3 指纹不变
 		if err := uTlsConn.BuildHandshakeState(); err == nil {
 			for _, ext := range uTlsConn.Extensions {
@@ -149,7 +153,7 @@ func newFingerprintTransport() http.RoundTripper {
 			}
 		}
 
-		err = uTlsConn.Handshake()
+		err = uTlsConn.HandshakeContext(ctx)
 		if err != nil {
 			tcpConn.Close()
 			return nil, fmt.Errorf("uTLS handshake failed: %w", err)
@@ -159,6 +163,12 @@ func newFingerprintTransport() http.RoundTripper {
 	}
 
 	return tr
+}
+
+func closeClientIdleConnections(client *http.Client) {
+	if client != nil {
+		client.CloseIdleConnections()
+	}
 }
 
 // 根据用户名生成唯一的 32 位大写 MD5 浏览器设备指纹
@@ -305,6 +315,7 @@ func PerformCasLogin(loginURL string, username string, password string) (*CasLog
 	}
 
 	client := newCasHttpClient(jar, 20*time.Second)
+	defer closeClientIdleConnections(client)
 	loginResp, _, err := submitCasPasswordForm(client, loginURL, username, password, defaultUserAgent)
 	if err != nil {
 		return nil, err
@@ -347,9 +358,49 @@ func ensureCasServiceURL(loginURL, webvpnBaseURL string) string {
 	return parsed.String()
 }
 
+func tryFastPathCasLogin(effectiveLoginURL, webvpnBaseURL, ua, cookieWithSDUUID string) (string, string, bool) {
+	fastJar, err := cookiejar.New(nil)
+	if err != nil {
+		return "", "", false
+	}
+	injectCookiesToJar(fastJar, effectiveLoginURL, cookieWithSDUUID)
+	injectCookiesToJar(fastJar, webvpnBaseURL, cookieWithSDUUID)
+
+	fastClient := newCasHttpClient(fastJar, 20*time.Second)
+	defer closeClientIdleConnections(fastClient)
+
+	fastReq, reqErr := http.NewRequest("GET", effectiveLoginURL, nil)
+	if reqErr != nil {
+		return "", "", false
+	}
+	setBrowserHeaders(fastReq, ua, false)
+
+	resp, doErr := fastClient.Do(fastReq)
+	if doErr != nil {
+		return "", "", false
+	}
+	initialFinalURL := resp.Request.URL.String()
+	statusCode := resp.StatusCode
+	drainAndClose(resp.Body, 256*1024)
+
+	if statusCode >= 200 && statusCode < 300 && !isGatewayAuthURL(initialFinalURL) {
+		fastCookieStr, hasTicket := collectJarCookies(fastClient.Jar, effectiveLoginURL, webvpnBaseURL)
+		if hasTicket {
+			verifiedCookie, verifyErr := verifySessionWithClient(fastClient, webvpnBaseURL, fastCookieStr, ua)
+			if verifyErr == nil {
+				return verifiedCookie, initialFinalURL, true
+			}
+			fmt.Printf("[免密失效] 网关验活未通过 (%v)，回退到密码/MFA 登录流程...\n", verifyErr)
+		}
+	} else {
+		fmt.Printf("[免密失效] Cookie 已过期或网关返回状态 %d (%s)，自动回退到密码/MFA 登录流程...\n", statusCode, initialFinalURL)
+	}
+	return "", "", false
+}
+
 // 双因子 CAS 认证第一阶段：密码认证与短信码触发
 // 注意：在未确认进入 MFA 或未通过网关验活前，绝不污染全局活动会话或 MFA 状态。
-func performCasLoginStart(loginURL string, username string, password string, webvpnBaseURL string, ua string, previousCookieStr string) (status string, executionToken string, err error) {
+func performCasLoginStart(loginURL string, username string, password string, webvpnBaseURL string, ua string, previousCookieStr string, allowStoreMfa bool, expectedLoginGen uint64) (status string, executionToken string, err error) {
 	if ua == "" {
 		ua = defaultUserAgent
 	}
@@ -370,32 +421,9 @@ func performCasLoginStart(loginURL string, username string, password string, web
 	// 仅当历史 Cookie 中确实包含 wengine_vpn_ticket 时尝试，且必须通过网关真实验活
 	// ==========================================
 	if strings.Contains(previousCookieStr, "wengine_vpn_ticket") {
-		fastJar, _ := cookiejar.New(nil)
-		injectCookiesToJar(fastJar, effectiveLoginURL, cookieWithSDUUID)
-		injectCookiesToJar(fastJar, webvpnBaseURL, cookieWithSDUUID)
-
-		fastClient := newCasHttpClient(fastJar, 20*time.Second)
-		if fastReq, reqErr := http.NewRequest("GET", effectiveLoginURL, nil); reqErr == nil {
-			setBrowserHeaders(fastReq, ua, false)
-			if resp, doErr := fastClient.Do(fastReq); doErr == nil {
-				initialFinalURL := resp.Request.URL.String()
-				statusCode := resp.StatusCode
-				drainAndClose(resp.Body, 256*1024)
-
-				if statusCode >= 200 && statusCode < 300 && !isGatewayAuthURL(initialFinalURL) {
-					fastCookieStr, hasTicket := collectJarCookies(fastClient.Jar, effectiveLoginURL, webvpnBaseURL)
-					if hasTicket {
-						verifiedCookie, verifyErr := verifySessionWithClient(fastClient, webvpnBaseURL, fastCookieStr, ua)
-						if verifyErr == nil {
-							fmt.Printf("[免密直达] 本地持久化 Cookie 验活通过，跳过认证！目标 URL: %s\n", initialFinalURL)
-							return "SUCCESS", verifiedCookie, nil
-						}
-						fmt.Printf("[免密失效] 网关验活未通过 (%v)，回退到密码/MFA 登录流程...\n", verifyErr)
-					}
-				} else {
-					fmt.Printf("[免密失效] Cookie 已过期或网关返回状态 %d (%s)，自动回退到密码/MFA 登录流程...\n", statusCode, initialFinalURL)
-				}
-			}
+		if verifiedCookie, initialFinalURL, ok := tryFastPathCasLogin(effectiveLoginURL, webvpnBaseURL, ua, cookieWithSDUUID); ok {
+			fmt.Printf("[免密直达] 本地持久化 Cookie 验活通过，跳过认证！目标 URL: %s\n", initialFinalURL)
+			return "SUCCESS", verifiedCookie, nil
 		}
 	}
 
@@ -410,6 +438,13 @@ func performCasLoginStart(loginURL string, username string, password string, web
 	injectDeviceCookiesOnly(jar, webvpnBaseURL, cookieWithSDUUID)
 
 	client := newCasHttpClient(jar, 20*time.Second)
+	keepClientForMfa := false
+	defer func() {
+		if !keepClientForMfa {
+			closeClientIdleConnections(client)
+		}
+	}()
+
 	loginResp, execution, err := submitCasPasswordForm(client, effectiveLoginURL, username, password, ua)
 	if err != nil {
 		return "", "", err
@@ -436,15 +471,24 @@ func performCasLoginStart(loginURL string, username string, password string, web
 			mfaExecution = execution
 		}
 
-		// 仅在确认进入 MFA 阶段时记录待确认的 MFA 上下文
-		stateMu.Lock()
-		mfaClient = client
-		mfaCasLoginURL = effectiveLoginURL
-		mfaBaseURL = webvpnBaseURL
-		mfaUsername = username
-		mfaPassword = password
-		mfaUserAgent = ua
-		stateMu.Unlock()
+		if allowStoreMfa {
+			// 仅在交互式登录、未过期且确认进入 MFA 阶段时记录待确认的 MFA 上下文
+			stateMu.Lock()
+			if expectedLoginGen != 0 && loginOpGen != expectedLoginGen {
+				stateMu.Unlock()
+				return "", "", fmt.Errorf("登录已取消或已被新登录覆盖")
+			}
+			oldMfaClient := mfaClient
+			mfaClient = client
+			mfaCasLoginURL = effectiveLoginURL
+			mfaBaseURL = webvpnBaseURL
+			mfaUsername = username
+			mfaPassword = password
+			mfaUserAgent = ua
+			stateMu.Unlock()
+			keepClientForMfa = true
+			closeClientIdleConnections(oldMfaClient)
+		}
 
 		return "NEED_MFA", mfaExecution, nil
 	}

@@ -1,6 +1,10 @@
 package webvpncore
 
 import (
+	"bufio"
+	"bytes"
+	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -10,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestEncryptHost(t *testing.T) {
@@ -946,6 +951,811 @@ func TestLocalSecureCryptoInvalidInput(t *testing.T) {
 	if _, err := PKCS7UnPadding([]byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 9, 2}); err == nil {
 		t.Fatalf("expected inconsistent padding byte error")
 	}
+}
+
+type failingReadCloser struct {
+	err error
+}
+
+func (f *failingReadCloser) Read(_ []byte) (int, error) {
+	return 0, f.err
+}
+
+func (f *failingReadCloser) Close() error {
+	return nil
+}
+
+func TestProcessForwardContextCancelReadErrorAndStreamingLimits(t *testing.T) {
+	defer ResetSession()
+
+	origBodyLimit := retryBodyCacheLimit
+	origTextLimit := textRewriteMaxSize
+	retryBodyCacheLimit = 16
+	textRewriteMaxSize = 32
+	defer func() {
+		retryBodyCacheLimit = origBodyLimit
+		textRewriteMaxSize = origTextLimit
+	}()
+
+	var upstreamHits atomic.Int32
+	var gotStreamContentLength atomic.Int64
+	upstreamCancelled := make(chan struct{}, 1)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/slow"):
+			select {
+			case <-r.Context().Done():
+				select {
+				case upstreamCancelled <- struct{}{}:
+				default:
+				}
+			case <-time.After(3 * time.Second):
+				w.WriteHeader(http.StatusOK)
+			}
+		case strings.HasSuffix(r.URL.Path, "/upload"):
+			gotStreamContentLength.Store(r.ContentLength)
+			body, _ := io.ReadAll(r.Body)
+			w.Header().Set("Content-Type", "text/plain")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(body)
+		case strings.HasSuffix(r.URL.Path, "/bigtext"):
+			w.Header().Set("Content-Type", "text/html")
+			payload := strings.Repeat("https://example.com/", 4) // > 32 bytes
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(payload))
+		case strings.HasSuffix(r.URL.Path, "/smalltext"):
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`https://cas.guet.edu.cn/ok`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	InitProxy(srv.URL, "wengine_vpn_ticket=test", "")
+
+	t.Run("context_cancel_aborts_upstream", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+		defer cancel()
+		req := httptest.NewRequest(http.MethodGet, "http://10.1.2.3/slow", nil).WithContext(ctx)
+		rec := httptest.NewRecorder()
+		processForward(rec, req)
+
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("expected 502 on cancelled context, got %d", rec.Code)
+		}
+		select {
+		case <-upstreamCancelled:
+		case <-time.After(1 * time.Second):
+			t.Fatalf("expected upstream request context to cancel promptly")
+		}
+	})
+
+	t.Run("read_error_aborts_without_forwarding", func(t *testing.T) {
+		beforeHits := upstreamHits.Load()
+		req := httptest.NewRequest(http.MethodPost, "http://10.1.2.3/upload", nil)
+		req.Body = &failingReadCloser{err: errors.New("read failed")}
+		req.ContentLength = 10
+		rec := httptest.NewRecorder()
+		processForward(rec, req)
+
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 on request body read error, got %d", rec.Code)
+		}
+		if upstreamHits.Load() != beforeHits {
+			t.Fatalf("expected failing request body not to reach upstream")
+		}
+	})
+
+	t.Run("large_upload_preserves_content_length", func(t *testing.T) {
+		largeBody := bytes.Repeat([]byte("A"), 64) // > retryBodyCacheLimit (16)
+		req := httptest.NewRequest(http.MethodPost, "http://10.1.2.3/upload", bytes.NewReader(largeBody))
+		rec := httptest.NewRecorder()
+		processForward(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200, got %d", rec.Code)
+		}
+		if got := gotStreamContentLength.Load(); got != 64 {
+			t.Fatalf("expected preserved Content-Length 64, got %d", got)
+		}
+		if rec.Body.Len() != 64 {
+			t.Fatalf("expected echoed body length 64, got %d", rec.Body.Len())
+		}
+	})
+
+	t.Run("large_text_streams_untouched_while_small_rewrites", func(t *testing.T) {
+		bigReq := httptest.NewRequest(http.MethodGet, "http://10.1.2.3/bigtext", nil)
+		bigRec := httptest.NewRecorder()
+		processForward(bigRec, bigReq)
+		expectedBig := strings.Repeat("https://example.com/", 4)
+		if bigRec.Body.String() != expectedBig {
+			t.Fatalf("expected large text untouched, got %q", bigRec.Body.String())
+		}
+
+		smallReq := httptest.NewRequest(http.MethodGet, "http://10.1.2.3/smalltext", nil)
+		smallRec := httptest.NewRecorder()
+		processForward(smallRec, smallReq)
+		if smallRec.Body.String() != "http://cas.guet.edu.cn/ok" {
+			t.Fatalf("expected small text rewritten to http, got %q", smallRec.Body.String())
+		}
+	})
+}
+
+func TestStartStopProxyRestartDoesNotKillNewHeartbeat(t *testing.T) {
+	defer ResetSession()
+	defer StopProxy()
+
+	InitProxy("https://v.guet.edu.cn", "wengine_vpn_ticket=test", "")
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen failed: %v", err)
+	}
+	addr := ln.Addr().String()
+	ln.Close()
+
+	if err := StartProxy(addr); err != nil {
+		t.Fatalf("first StartProxy failed: %v", err)
+	}
+	if err := StopProxy(); err != nil {
+		t.Fatalf("first StopProxy failed: %v", err)
+	}
+	if err := StartProxy(addr); err != nil {
+		t.Fatalf("second StartProxy failed: %v", err)
+	}
+
+	time.Sleep(50 * time.Millisecond)
+	stateMu.RLock()
+	ctx := proxyCtx
+	stateMu.RUnlock()
+	if ctx == nil {
+		t.Fatalf("expected new proxyCtx to remain active after restart")
+	}
+	select {
+	case <-ctx.Done():
+		t.Fatalf("expected new proxyCtx not to be cancelled by old Serve goroutine")
+	default:
+	}
+
+	if err := StopProxy(); err != nil {
+		t.Fatalf("second StopProxy failed: %v", err)
+	}
+	select {
+	case <-ctx.Done():
+	case <-time.After(1 * time.Second):
+		t.Fatalf("expected proxyCtx to cancel after StopProxy")
+	}
+}
+
+func TestReconnectSessionSkipsRedundantLoginAndGuardsSessionGen(t *testing.T) {
+	defer ResetSession()
+	defer SetSessionCallback(nil)
+
+	var casGetCount atomic.Int32
+	enterCas := make(chan struct{}, 1)
+	releaseCas := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/authserver/login":
+			casGetCount.Add(1)
+			select {
+			case enterCas <- struct{}{}:
+			default:
+			}
+			<-releaseCas
+			if r.Method == http.MethodGet {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`<input type="hidden" id="execution" value="exec1" />`))
+				return
+			}
+			http.SetCookie(w, &http.Cookie{Name: "wengine_vpn_ticket", Value: "staleReconnectTicket", Path: "/"})
+			http.Redirect(w, r, "/", http.StatusFound)
+		case "/authserver/bfp/info":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+		case "/":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`<html>ok</html>`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	InitProxy(srv.URL, "wengine_vpn_ticket=freshNow", "")
+	stateMu.RLock()
+	gen := sessionGen
+	stateMu.RUnlock()
+
+	// 当已知 cookie 已不同于传入的 failedCookie 时，应直接跳过重连
+	if ok := reconnectSessionWithState("wengine_vpn_ticket=oldCookie", gen); !ok {
+		t.Fatalf("expected reconnectSessionWithState to succeed without CAS request when cookie already rotated")
+	}
+	if casGetCount.Load() != 0 {
+		t.Fatalf("expected 0 CAS calls when cookie already refreshed, got %d", casGetCount.Load())
+	}
+
+	// 验证后台重连期间若 ResetSession 切换了代际，旧重连结果不得污染新会话
+	stateMu.Lock()
+	activeCasLoginURL = srv.URL + "/authserver/login"
+	activeUsername = "oldUser"
+	activePassword = "oldPass"
+	stateMu.Unlock()
+
+	cb := &mockSessionCallback{}
+	SetSessionCallback(cb)
+
+	done := make(chan bool, 1)
+	go func() {
+		done <- reconnectSessionWithState("wengine_vpn_ticket=freshNow", gen)
+	}()
+
+	select {
+	case <-enterCas:
+	case <-time.After(2 * time.Second):
+		close(releaseCas)
+		t.Fatalf("timed out waiting for CAS login start")
+	}
+
+	// 在旧账号重连返回前重置会话
+	ResetSession()
+	close(releaseCas)
+
+	if ok := <-done; ok {
+		t.Fatalf("expected stale reconnect after ResetSession to return false")
+	}
+	if GetCookie() != "" {
+		t.Fatalf("expected GetCookie to remain empty after ResetSession, got %q", GetCookie())
+	}
+	cb.mu.Lock()
+	cookieUpdates := len(cb.cookies)
+	cb.mu.Unlock()
+	if cookieUpdates != 0 {
+		t.Fatalf("expected 0 OnCookieUpdated callbacks for stale session, got %d", cookieUpdates)
+	}
+}
+
+func TestConnectTunnelExternalHttpsHalfCloseLoopbackBlockAndStopClose(t *testing.T) {
+	defer ResetSession()
+	defer StopProxy()
+
+	InitProxy("https://v.guet.edu.cn", "wengine_vpn_ticket=test", "")
+	stateMu.Lock()
+	activeCasLoginURL = "https://cas.guet.edu.cn/authserver/login"
+	stateMu.Unlock()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen failed: %v", err)
+	}
+	proxyAddr := ln.Addr().String()
+	ln.Close()
+
+	if err := StartProxy(proxyAddr); err != nil {
+		t.Fatalf("StartProxy failed: %v", err)
+	}
+
+	sendConnect := func(target string) (net.Conn, *bufio.Reader, string) {
+		conn, err := net.DialTimeout("tcp", proxyAddr, 2*time.Second)
+		if err != nil {
+			t.Fatalf("dial proxy failed: %v", err)
+		}
+		_, err = conn.Write([]byte("CONNECT " + target + " HTTP/1.1\r\nHost: " + target + "\r\n\r\n"))
+		if err != nil {
+			t.Fatalf("write CONNECT failed: %v", err)
+		}
+		br := bufio.NewReader(conn)
+		statusLine, err := br.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read CONNECT status failed: %v", err)
+		}
+		for {
+			line, err := br.ReadString('\n')
+			if err != nil || line == "\r\n" {
+				break
+			}
+		}
+		return conn, br, statusLine
+	}
+
+	// 1. 网关及 CAS 域名（忽略大小写）返回 502
+	for _, host := range []string{"v.guet.edu.cn:443", "CAS.GUET.EDU.CN:443"} {
+		c, _, status := sendConnect(host)
+		c.Close()
+		if !strings.Contains(status, "502") {
+			t.Fatalf("expected 502 for gateway/CAS %s, got %q", host, status)
+		}
+	}
+
+	// 2. 默认拦截回环地址返回 403
+	for _, host := range []string{"127.0.0.1:443", "localhost:443"} {
+		c, _, status := sendConnect(host)
+		c.Close()
+		if !strings.Contains(status, "403") {
+			t.Fatalf("expected 403 for loopback %s, got %q", host, status)
+		}
+	}
+
+	// 3. 外部 HTTPS CONNECT 盲转发应支持 TCP 半关闭不截断响应
+	allowLoopbackConnectForTest = true
+	defer func() { allowLoopbackConnectForTest = false }()
+
+	echoLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("echo listen failed: %v", err)
+	}
+	defer echoLn.Close()
+
+	go func() {
+		conn, err := echoLn.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		reqData, _ := io.ReadAll(conn)
+		if string(reqData) == "ping" {
+			time.Sleep(30 * time.Millisecond)
+			_, _ = conn.Write([]byte("pong-complete"))
+		}
+	}()
+
+	c, br, status := sendConnect(echoLn.Addr().String())
+	if !strings.Contains(status, "200") {
+		c.Close()
+		t.Fatalf("expected 200 Connection Established, got %q", status)
+	}
+	if _, err := c.Write([]byte("ping")); err != nil {
+		c.Close()
+		t.Fatalf("write tunnel payload failed: %v", err)
+	}
+	if tcpConn, ok := c.(*net.TCPConn); ok {
+		_ = tcpConn.CloseWrite()
+	}
+	gotResp, err := io.ReadAll(br)
+	c.Close()
+	if err != nil || string(gotResp) != "pong-complete" {
+		t.Fatalf("expected full pong-complete after half-close, got %q (err=%v)", string(gotResp), err)
+	}
+
+	// 4. StopProxy 应立即关闭活跃的 hijacked CONNECT 隧道
+	idleLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("idle listen failed: %v", err)
+	}
+	defer idleLn.Close()
+
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		conn, err := idleLn.Accept()
+		if err == nil {
+			accepted <- conn
+		}
+	}()
+
+	idleClient, idleBr, idleStatus := sendConnect(idleLn.Addr().String())
+	defer idleClient.Close()
+	if !strings.Contains(idleStatus, "200") {
+		t.Fatalf("expected 200 for idle tunnel, got %q", idleStatus)
+	}
+	serverPeer := <-accepted
+	defer serverPeer.Close()
+
+	readErrCh := make(chan error, 1)
+	go func() {
+		buf := make([]byte, 16)
+		_, err := idleBr.Read(buf)
+		readErrCh <- err
+	}()
+
+	if err := StopProxy(); err != nil {
+		t.Fatalf("StopProxy failed: %v", err)
+	}
+	select {
+	case err := <-readErrCh:
+		if err == nil {
+			t.Fatalf("expected tunnel read to fail/EOF after StopProxy")
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatalf("expected StopProxy to close active hijacked CONNECT tunnel promptly")
+	}
+}
+
+func TestFingerprintTransportHandshakeRespectsContextCancel(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen failed: %v", err)
+	}
+	defer ln.Close()
+
+	stopPeer := make(chan struct{})
+	doneAccept := make(chan struct{})
+	go func() {
+		defer close(doneAccept)
+		conn, err := ln.Accept()
+		if err == nil {
+			defer conn.Close()
+			<-stopPeer
+		}
+	}()
+
+	tr := newFingerprintTransport().(*http.Transport)
+	defer tr.CloseIdleConnections()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	_, err = tr.DialTLSContext(ctx, "tcp", ln.Addr().String())
+	elapsed := time.Since(start)
+	close(stopPeer)
+	if err == nil {
+		t.Fatalf("expected DialTLSContext to fail on stalled TLS handshake")
+	}
+	if elapsed > 1*time.Second {
+		t.Fatalf("expected DialTLSContext to abort near 150ms, took %v", elapsed)
+	}
+	<-doneAccept
+}
+
+func TestReconnectSessionCrossAccountDoesNotKickNewAccount(t *testing.T) {
+	defer ResetSession()
+	defer SetSessionCallback(nil)
+
+	enterUserA := make(chan struct{}, 1)
+	releaseUserA := make(chan struct{})
+	var userBReconnected atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/authserver/login":
+			if r.Method == http.MethodGet {
+				stateMu.RLock()
+				u := activeUsername
+				stateMu.RUnlock()
+				if u == "userA" {
+					select {
+					case enterUserA <- struct{}{}:
+					default:
+					}
+					<-releaseUserA
+				}
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`<input type="hidden" id="execution" value="execCross" />`))
+				return
+			}
+			_ = r.ParseForm()
+			if r.FormValue("username") == "userB" {
+				userBReconnected.Store(true)
+				http.SetCookie(w, &http.Cookie{Name: "wengine_vpn_ticket", Value: "ticketB_fresh", Path: "/"})
+			} else {
+				http.SetCookie(w, &http.Cookie{Name: "wengine_vpn_ticket", Value: "ticketA_fresh", Path: "/"})
+			}
+			http.Redirect(w, r, "/", http.StatusFound)
+		case "/authserver/bfp/info":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+		case "/":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`<html>ok</html>`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	// 1. 账号 A 发起慢速重连
+	InitProxy(srv.URL, "wengine_vpn_ticket=ticketA_expired", "")
+	stateMu.Lock()
+	activeCasLoginURL = srv.URL + "/authserver/login"
+	activeUsername = "userA"
+	activePassword = "passA"
+	genA := sessionGen
+	stateMu.Unlock()
+
+	doneA := make(chan bool, 1)
+	go func() {
+		doneA <- reconnectSessionWithState("wengine_vpn_ticket=ticketA_expired", genA)
+	}()
+
+	select {
+	case <-enterUserA:
+	case <-time.After(2 * time.Second):
+		close(releaseUserA)
+		t.Fatalf("timed out waiting for userA CAS GET")
+	}
+
+	// 2. 在 A 重连尚未完成时切换到账号 B
+	commitActiveSession(srv.URL, srv.URL+"/authserver/login", "userB", "passB", "wengine_vpn_ticket=ticketB_expired", "")
+	stateMu.RLock()
+	genB := sessionGen
+	stateMu.RUnlock()
+
+	// 3. 账号 B 并发触发重连，随后放行账号 A
+	doneB := make(chan bool, 1)
+	go func() {
+		doneB <- reconnectSessionWithState("wengine_vpn_ticket=ticketB_expired", genB)
+	}()
+
+	time.Sleep(30 * time.Millisecond)
+	close(releaseUserA)
+
+	if okA := <-doneA; okA {
+		t.Fatalf("expected stale userA reconnect to return false")
+	}
+	if okB := <-doneB; !okB {
+		t.Fatalf("expected userB reconnect not to inherit userA failure and succeed")
+	}
+	if !userBReconnected.Load() {
+		t.Fatalf("expected userB to execute its own CAS login")
+	}
+	if !strings.Contains(GetCookie(), "wengine_vpn_ticket=ticketB_fresh") {
+		t.Fatalf("expected userB fresh ticket in cookie, got %q", GetCookie())
+	}
+}
+
+func TestCasLoginStartStaleAttemptDoesNotOverwriteActiveSession(t *testing.T) {
+	defer ResetSession()
+
+	enterA := make(chan struct{}, 1)
+	releaseA := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/authserver/login":
+			if r.Method == http.MethodGet {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`<input type="hidden" id="execution" value="execStale" />`))
+				return
+			}
+			_ = r.ParseForm()
+			if r.FormValue("username") == "userA" {
+				select {
+				case enterA <- struct{}{}:
+				default:
+				}
+				<-releaseA
+				http.SetCookie(w, &http.Cookie{Name: "wengine_vpn_ticket", Value: "ticketA_stale", Path: "/"})
+			} else {
+				http.SetCookie(w, &http.Cookie{Name: "wengine_vpn_ticket", Value: "ticketB_active", Path: "/"})
+			}
+			http.Redirect(w, r, "/", http.StatusFound)
+		case "/authserver/bfp/info":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+		case "/":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`<html>ok</html>`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := CasLoginStart(srv.URL+"/authserver/login", "userA", "passA", srv.URL, "", "")
+		errCh <- err
+	}()
+
+	select {
+	case <-enterA:
+	case <-time.After(2 * time.Second):
+		close(releaseA)
+		t.Fatalf("timed out waiting for userA POST")
+	}
+
+	// 取消旧登录并切换到账号 B
+	ResetSession()
+	if _, err := CasLoginStart(srv.URL+"/authserver/login", "userB", "passB", srv.URL, "", ""); err != nil {
+		close(releaseA)
+		t.Fatalf("userB CasLoginStart failed: %v", err)
+	}
+
+	close(releaseA)
+	if err := <-errCh; err == nil {
+		t.Fatalf("expected stale userA CasLoginStart to return error")
+	}
+	if !strings.Contains(GetCookie(), "wengine_vpn_ticket=ticketB_active") {
+		t.Fatalf("expected active cookie to stay ticketB_active, got %q", GetCookie())
+	}
+}
+
+func TestConnectTunnelRejectsEmptyHostAndTrailingDotLocalhost(t *testing.T) {
+	defer ResetSession()
+	defer StopProxy()
+
+	InitProxy("https://v.guet.edu.cn", "wengine_vpn_ticket=test", "")
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen failed: %v", err)
+	}
+	proxyAddr := ln.Addr().String()
+	ln.Close()
+
+	if err := StartProxy(proxyAddr); err != nil {
+		t.Fatalf("StartProxy failed: %v", err)
+	}
+
+	sendRawConnect := func(target string) string {
+		conn, err := net.DialTimeout("tcp", proxyAddr, 2*time.Second)
+		if err != nil {
+			t.Fatalf("dial proxy failed: %v", err)
+		}
+		defer conn.Close()
+		_, err = conn.Write([]byte("CONNECT " + target + " HTTP/1.1\r\nHost: " + target + "\r\n\r\n"))
+		if err != nil {
+			t.Fatalf("write CONNECT failed: %v", err)
+		}
+		br := bufio.NewReader(conn)
+		statusLine, err := br.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read status failed: %v", err)
+		}
+		return statusLine
+	}
+
+	if status := sendRawConnect(":443"); !strings.Contains(status, "400") {
+		t.Fatalf("expected 400 Bad Request for empty host CONNECT :443, got %q", status)
+	}
+	if status := sendRawConnect("localhost.:443"); !strings.Contains(status, "403") {
+		t.Fatalf("expected 403 Forbidden for trailing-dot localhost.:443, got %q", status)
+	}
+	if status := sendRawConnect("sub.localhost:443"); !strings.Contains(status, "403") {
+		t.Fatalf("expected 403 Forbidden for sub.localhost:443, got %q", status)
+	}
+}
+
+func TestHeartbeatAbortsInFlightProbeOnStopProxy(t *testing.T) {
+	defer ResetSession()
+	defer SetSessionCallback(nil)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(3 * time.Second):
+			http.Redirect(w, r, "/users/sign_in", http.StatusFound)
+		}
+	}))
+	defer srv.Close()
+
+	InitProxy(srv.URL, "wengine_vpn_ticket=test", "")
+	cb := &mockSessionCallback{}
+	SetSessionCallback(cb)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(60 * time.Millisecond)
+		cancel()
+	}()
+
+	start := time.Now()
+	checkAndMaintainSessionWithContext(ctx)
+	elapsed := time.Since(start)
+	if elapsed > 1*time.Second {
+		t.Fatalf("expected heartbeat probe to abort promptly on cancel, took %v", elapsed)
+	}
+	cb.mu.Lock()
+	expiredCount := len(cb.expired)
+	cb.mu.Unlock()
+	if expiredCount != 0 {
+		t.Fatalf("expected 0 OnSessionExpired callbacks when proxy stops, got %d", expiredCount)
+	}
+}
+
+func TestProcessForwardTextReadErrorDoesNotLeakUpstreamHeaders(t *testing.T) {
+	defer ResetSession()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen failed: %v", err)
+	}
+	defer ln.Close()
+
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		br := bufio.NewReader(conn)
+		_, _ = http.ReadRequest(br)
+		// 声明 Content-Length: 100 并发送敏感上游头，但只写 5 字节即强制断连触发读体失败
+		_, _ = conn.Write([]byte(
+			"HTTP/1.1 200 OK\r\n" +
+				"Content-Type: text/html\r\n" +
+				"Content-Length: 100\r\n" +
+				"Set-Cookie: JSESSIONID=shouldNotLeak\r\n" +
+				"Location: /secret\r\n" +
+				"X-Upstream: leaked\r\n\r\n" +
+				"hello",
+		))
+	}()
+
+	InitProxy("http://"+ln.Addr().String(), "wengine_vpn_ticket=test", "")
+	req := httptest.NewRequest(http.MethodGet, "http://10.1.2.3/page", nil)
+	rec := httptest.NewRecorder()
+	processForward(rec, req)
+
+	res := rec.Result()
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusBadGateway {
+		t.Fatalf("expected 502 Bad Gateway on truncated text body, got %d", res.StatusCode)
+	}
+	if len(res.Header.Values("Set-Cookie")) != 0 {
+		t.Fatalf("expected no leaked Set-Cookie header on 502, got %v", res.Header.Values("Set-Cookie"))
+	}
+	if res.Header.Get("Location") != "" || res.Header.Get("X-Upstream") != "" {
+		t.Fatalf("expected no leaked upstream headers on 502, got %v", res.Header)
+	}
+}
+
+func TestProcessForwardLargeUploadExpiredTriggersBackgroundSelfHeal(t *testing.T) {
+	defer ResetSession()
+
+	origBodyLimit := retryBodyCacheLimit
+	retryBodyCacheLimit = 16
+	defer func() { retryBodyCacheLimit = origBodyLimit }()
+
+	healedDone := make(chan struct{})
+	var healOnce sync.Once
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/http/"):
+			_, _ = io.Copy(io.Discard, r.Body)
+			http.Redirect(w, r, "/users/sign_in", http.StatusFound)
+		case r.URL.Path == "/authserver/login":
+			if r.Method == http.MethodGet {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`<input type="hidden" id="execution" value="execBig" />`))
+				return
+			}
+			http.SetCookie(w, &http.Cookie{Name: "wengine_vpn_ticket", Value: "bigUploadFreshTicket", Path: "/"})
+			http.Redirect(w, r, "/", http.StatusFound)
+		case r.URL.Path == "/authserver/bfp/info":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{}`))
+		case r.URL.Path == "/":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`<html>ok</html>`))
+			healOnce.Do(func() { close(healedDone) })
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	InitProxy(srv.URL, "wengine_vpn_ticket=expiredTicket", "")
+	stateMu.Lock()
+	activeCasLoginURL = srv.URL + "/authserver/login"
+	activeUsername = "bigUser"
+	activePassword = "bigPass"
+	stateMu.Unlock()
+
+	largeBody := bytes.Repeat([]byte("X"), 64) // > retryBodyCacheLimit (16)
+	req := httptest.NewRequest(http.MethodPost, "http://10.1.2.3/upload", bytes.NewReader(largeBody))
+	rec := httptest.NewRecorder()
+	processForward(rec, req)
+
+	select {
+	case <-healedDone:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected oversized expired upload to trigger background self-heal")
+	}
+
+	deadline := time.Now().Add(1 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(GetCookie(), "wengine_vpn_ticket=bigUploadFreshTicket") {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("expected GetCookie to refresh to bigUploadFreshTicket, got %q", GetCookie())
 }
 
 
