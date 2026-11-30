@@ -26,10 +26,14 @@ android {
         versionName = "1.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
 
-        ndk {
-            // 明确告诉 Android 只需要打包这一个架构的库
-            abiFilters.add("arm64-v8a")
+    splits {
+        abi {
+            isEnable = true
+            reset()
+            include("arm64-v8a", "x86_64")
+            isUniversalApk = false
         }
     }
 
@@ -66,6 +70,10 @@ android {
     }
     buildFeatures {
         compose = true
+    }
+    androidResources {
+        // 仅保留默认英文与中文资源，剔除依赖库中的其他语言翻译
+        localeFilters += setOf("en", "zh-rCN", "zh-rTW", "zh-rHK")
     }
     lint {
         checkReleaseBuilds = false
