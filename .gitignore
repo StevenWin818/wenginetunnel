@@ -12,6 +12,17 @@ local.properties
 
 # Privacy & Secrets
 webvpn-core/webvpn_cookie.txt
+*cookie*.txt
+webvpn-core/temp/
+*.har
+*.pcap
+*.pcapng
+*.chls
+*.saz
+*.jks
+*.keystore
+*.p12
+*.pfx
 *.log
 *.txt
 
