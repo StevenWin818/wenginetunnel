@@ -22,8 +22,8 @@ android {
         applicationId = "io.github.stevenwin818.wenginetunnel"
         minSdk = 31
         targetSdk = 37
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 26120201
+        versionName = "2.0.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
